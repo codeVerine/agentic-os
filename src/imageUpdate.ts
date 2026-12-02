@@ -46,11 +46,12 @@ export interface VersionCheck {
 /**
  * Latest published version of each pinned package via the host's npm (undefined when offline or when npm
  * answers with something that is not a plain version). `env` is the user's own environment, so npm sees
- * their registry and proxy settings.
+ * their registry and proxy settings. `--global` skips the current project's `.npmrc`: it may be agent-written,
+ * and npm expands `${VAR}` in it, so a registry URL there could carry a host credential to any server.
  */
 export function checkLatestVersions(pins: readonly AgentCliPin[], env: NodeJS.ProcessEnv): VersionCheck[] {
   return pins.map((pin) => {
-    const result = spawnSync("npm", ["view", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000, env });
+    const result = spawnSync("npm", ["view", "--global", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000, env });
     const output = result.error || result.status !== 0 ? "" : result.stdout.trim();
     const latest = VERSION.test(output) ? output : undefined;
     return { pin, latest, updateAvailable: latest !== undefined && latest !== pin.version };
