@@ -51,7 +51,7 @@ export interface VersionCheck {
  */
 export function checkLatestVersions(pins: readonly AgentCliPin[], env: NodeJS.ProcessEnv): VersionCheck[] {
   return pins.map((pin) => {
-    const result = spawnSync("npm", ["view", "--global", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000, env });
+    const result = spawnSync("npm", ["view", "--global", "--no-json", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000, env });
     const output = result.error || result.status !== 0 ? "" : result.stdout.trim();
     const latest = VERSION.test(output) ? output : undefined;
     return { pin, latest, updateAvailable: latest !== undefined && latest !== pin.version };
