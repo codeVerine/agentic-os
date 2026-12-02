@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { AGENT_NAMES, AGENTS } from "../src/agents.ts";
-import { dockerEndpointEnv, sandcastleHostEnv, terminalEnv } from "../src/hostenv.ts";
+import { dockerEndpointEnv, hostToolEnv, sandcastleHostEnv, terminalEnv } from "../src/hostenv.ts";
 import { parseSecretsEnv, selectAgentEnv, unroutedKeys } from "../src/secrets.ts";
 
 describe("selectAgentEnv", () => {
@@ -103,6 +103,64 @@ describe("sandcastleHostEnv", () => {
         ],
       },
     );
+  });
+});
+
+describe("hostToolEnv", () => {
+  const host = {
+    PATH: "/usr/bin",
+    HOME: "/Users/me",
+    LC_ALL: "en_US.UTF-8",
+    https_proxy: "http://proxy:3128",
+    SSL_CERT_FILE: "/etc/ca.pem",
+    GH_TOKEN: "gh-token",
+    GITHUB_TOKEN: "github-token",
+    GH_HOST: "ghe.example.com",
+    GH_ENTERPRISE_TOKEN: "ghe-token",
+    GH_DEBUG: "api",
+    NPM_CONFIG_REGISTRY: "https://mirror.example.com/",
+    NPM_CONFIG_JSON: "true",
+    npm_config_parseable: "true",
+    NODE_OPTIONS: "--require /tmp/x.js",
+    NODE_EXTRA_CA_CERTS: "/etc/extra.pem",
+    CURL_HOME: "/tmp/curlrc-dir",
+    CURL_CA_BUNDLE: "/etc/curl-ca.pem",
+    AWS_SECRET_ACCESS_KEY: "aws",
+  };
+
+  test("gh keeps github.com auth and drops host retargeting and debug output", () => {
+    assert.deepEqual(hostToolEnv("gh", host), {
+      PATH: "/usr/bin",
+      HOME: "/Users/me",
+      LC_ALL: "en_US.UTF-8",
+      https_proxy: "http://proxy:3128",
+      SSL_CERT_FILE: "/etc/ca.pem",
+      GH_TOKEN: "gh-token",
+      GITHUB_TOKEN: "github-token",
+    });
+  });
+
+  test("npm keeps registry and CA settings in either case and drops output and NODE_OPTIONS", () => {
+    assert.deepEqual(hostToolEnv("npm", host), {
+      PATH: "/usr/bin",
+      HOME: "/Users/me",
+      LC_ALL: "en_US.UTF-8",
+      https_proxy: "http://proxy:3128",
+      SSL_CERT_FILE: "/etc/ca.pem",
+      NPM_CONFIG_REGISTRY: "https://mirror.example.com/",
+      NODE_EXTRA_CA_CERTS: "/etc/extra.pem",
+    });
+  });
+
+  test("curl keeps proxy and CA bundle but not CURL_HOME", () => {
+    assert.deepEqual(hostToolEnv("curl", host), {
+      PATH: "/usr/bin",
+      HOME: "/Users/me",
+      LC_ALL: "en_US.UTF-8",
+      https_proxy: "http://proxy:3128",
+      SSL_CERT_FILE: "/etc/ca.pem",
+      CURL_CA_BUNDLE: "/etc/curl-ca.pem",
+    });
   });
 });
 

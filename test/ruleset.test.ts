@@ -26,11 +26,11 @@ describe("protection ruleset", () => {
     const original = console.log;
     console.log = (line: string) => void lines.push(line);
     try {
-      applyProtectionRuleset({ owner: "octo", name: "demo" }, true);
+      applyProtectionRuleset({ owner: "octo", name: "demo" }, true, process.env);
     } finally {
       console.log = original;
     }
-    assert.match(lines.join("\n"), /gh api --method POST repos\/octo\/demo\/rulesets/);
+    assert.match(lines.join("\n"), /gh api --hostname github\.com --method POST repos\/octo\/demo\/rulesets/);
     assert.match(lines.join("\n"), /non_fast_forward/);
   });
 });

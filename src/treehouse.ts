@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AosError } from "./errors.ts";
+import { hostToolEnv } from "./hostenv.ts";
 import { aosRoot } from "./paths.ts";
 import type { WorktreeRecord } from "./registry.ts";
 
@@ -13,7 +13,7 @@ export const TREEHOUSE_MIN_VERSION = "v2.0.0";
 const TREEHOUSE_REPO = "kunchenguid/treehouse";
 
 /** Command name for the treehouse CLI, overridable in tests. Kept for compatibility; prefer resolveTreehouseCmd(). */
-const TREEHOUSE_CMD = process.env.AOS_TREEHOUSE_CMD ?? "treehouse";
+const TREEHOUSE_CMD = process.env.AOS_TREEHOUSE_CMD?.trim() || "treehouse";
 
 /**
  * The aos root captured when this module loads: cli.ts later strips process.env down to what
@@ -61,10 +61,8 @@ export function resolveTreehouseCmd(explicit?: string): string {
   if (explicit) return explicit;
   const override = process.env.AOS_TREEHOUSE_CMD?.trim();
   if (override) return override;
-  if (override === undefined) {
-    // Fall through to the import-time value for callers that set the env before this module loaded.
-    if (TREEHOUSE_CMD !== "treehouse" && isExecutable(TREEHOUSE_CMD)) return TREEHOUSE_CMD;
-  }
+  // cli.ts strips AOS_TREEHOUSE_CMD from process.env, so the value captured at load is the user's choice.
+  if (override === undefined && TREEHOUSE_CMD !== "treehouse") return TREEHOUSE_CMD;
   const vendored = vendoredTreehousePath();
   if (isExecutable(vendored)) return vendored;
   return "treehouse";
@@ -179,6 +177,8 @@ export interface InstallTreehouseOptions {
   readonly binDir: string;
   readonly version?: string;
   readonly force?: boolean;
+  /** The user's own environment, so curl gets their proxy and CA settings (filtered by hostToolEnv). */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -195,10 +195,16 @@ export function installTreehouse(options: InstallTreehouseOptions): { path: stri
   if (!options.force && binaryMatchesVersion(treehouseVersion(dest), version)) return { path: dest, fresh: false };
   const url = treehouseDownloadUrl(version);
   mkdirSync(options.binDir, { recursive: true });
-  const tmp = mkdtempSync(join(tmpdir(), "aos-treehouse-"));
+  // Same directory as the destination, so the final rename never crosses volumes.
+  const tmp = mkdtempSync(join(options.binDir, ".treehouse-"));
   try {
     const archive = join(tmp, treehouseAssetName(version));
-    const download = spawnSync("curl", ["-fsSL", "--max-time", "120", url, "-o", archive], { encoding: "utf8", timeout: 150_000 });
+    // -q (first) skips ~/.curlrc, so a stray `insecure` or output option there cannot apply to a binary that runs on the Mac.
+    const download = spawnSync("curl", ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", url, "-o", archive], {
+      encoding: "utf8",
+      timeout: 150_000,
+      env: hostToolEnv("curl", options.env ?? process.env),
+    });
     if (download.error || download.status !== 0) {
       throw new AosError(`downloading treehouse ${version} failed: ${(download.error?.message ?? download.stderr.trim()) || `curl exited ${download.status}`}`);
     }

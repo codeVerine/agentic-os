@@ -103,19 +103,21 @@ RUN install -d -o "$AGENT_UID" -g "$AGENT_GID" \
     /home/agent/.config \
     /home/agent/.config/opencode \
     /home/agent/.local \
-    /home/agent/.local/bin \
     /home/agent/.local/share \
     /home/agent/.local/share/aos-tools \
     /home/agent/.local/share/opencode \
     /home/agent/.local/state \
     /home/agent/.pi \
     /home/agent/.pi/agent \
-    /home/agent/workspace
+    /home/agent/workspace \
+  && ln -s /home/agent/.local/share/aos-tools/bin /home/agent/.local/bin
 
+# The persistent tool directory is shared by every project and agent, so it comes last on PATH: a binary
+# one session leaves there can never shadow the image's git, gh, node or agent CLIs in another session.
 ENV LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
     NPM_CONFIG_PREFIX=/home/agent/.local/share/aos-tools \
-    PATH=/home/agent/.local/share/aos-tools/bin:/home/agent/.local/bin:$PATH \
+    PATH=$PATH:/home/agent/.local/share/aos-tools/bin:/home/agent/.local/bin \
     NO_MISTAKES_INSTALL_DIR=/home/agent/.local/share/aos-tools/bin \
     NO_MISTAKES_LINK_DIR=/home/agent/.local/share/aos-tools/bin \
     CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH=/usr/local/bin/aos-chromium \

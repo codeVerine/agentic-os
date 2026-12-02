@@ -92,7 +92,9 @@ Mac                                                  Container (aos session)
 | The session git dir | read-write |
 | The repository's `.git` (config, hooks, refs, `commondir`, `worktrees/`) | not writable: mounted read-only at `/mnt/aos-host-git`, not mounted at its host path |
 | The repository's object stores (including chained alternates) | read-only at their host paths |
-| aos state, secrets of other agents, `~/AgenticOS/state/*` | not mounted |
+| `~/AgenticOS/state/pre-commit/<project>` | read-write, this project only |
+| `~/AgenticOS/state/developer-tools/<toolchain>` | read-write, shared by every project and agent (see [Other protections](#other-protections)) |
+| aos state, secrets of other agents, the rest of `~/AgenticOS/state/` | not mounted |
 
 ## Hooks and hook managers
 
@@ -116,6 +118,16 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
 
 ## Other protections
 
+- **Mount sources the container cannot redirect.** Docker follows a symlink in a bind mount's host path. So aos
+  never mounts a path that lies inside another read-write mount: the container could replace it with a
+  symlink to any Mac directory, and the next launch would mount that directory read-write. The shared
+  developer tool directory is therefore one mount, and `~/.local/bin` is a link inside the image, not a
+  second mount of its `bin`.
+- **Shared developer tools cannot shadow the image.** The developer tool directory comes last on `PATH`, so a
+  binary one session writes there (a `git`, `gh` or `node` that logs the GitHub token) never runs in place of
+  the image's own. What it does not stop: a tool you installed there, such as `gh-axi`, can be changed by any
+  session and then runs in every later session of every project and agent. Install only tools you would let
+  every agent share, and delete the directory to start clean.
 - **Dedicated treehouse pool.** aos leases from `~/AgenticOS/state/treehouse` (`treehouse --root`), not your
   default pool. `treehouse return` keeps ignored files, so a shared pool carried agent-written ignored files
   (`.husky/_` stubs) to whoever leased the slot next on the Mac, including other tools. Existing worktrees stay

@@ -10,7 +10,7 @@ import { launchAgent } from "./launch.ts";
 import { loginAgent } from "./login.ts";
 import { aosPaths, aosRoot } from "./paths.ts";
 import { installTreehouse, parseTreehouseInstallArgs, TREEHOUSE_PINNED_VERSION } from "./treehouse.ts";
-import { applyDockerfilePins, checkLatestVersions, confirmPrompt, formatUpdatePlan } from "./imageUpdate.ts";
+import { checkLatestVersions, confirmPrompt, formatUpdatePlan, readDockerfilePins, updateDockerfilePins } from "./imageUpdate.ts";
 import { guardStatus, installGuard, removeGuard } from "./guard.ts";
 import { applyProtectionRuleset, parseRepoSlug } from "./ruleset.ts";
 import { mainCheckout } from "./git.ts";
@@ -77,7 +77,7 @@ async function main(argv: readonly string[]): Promise<number> {
       if (sub !== "install") throw new AosError('Usage: aos treehouse install [--force] [--version=X]');
       const { force, version: requested } = parseTreehouseInstallArgs(flags);
       const version = requested ?? TREEHOUSE_PINNED_VERSION;
-      const { path, fresh } = installTreehouse({ binDir: paths.bin, version, force });
+      const { path, fresh } = installTreehouse({ binDir: paths.bin, version, force, env: hostEnv });
       console.log(fresh ? `treehouse ${version} installed to ${path}` : `treehouse ${version} already present at ${path}`);
       return 0;
     }
@@ -89,7 +89,7 @@ async function main(argv: readonly string[]): Promise<number> {
     case "image": {
       const [sub, ...args] = rest;
       if (sub === "build") return buildImage(hostIds(), args);
-      if (sub === "update") return imageUpdate(args);
+      if (sub === "update") return imageUpdate(args, hostEnv);
       throw new AosError("Usage: aos image build [docker build args] | aos image update [--check] [--yes]");
     }
     case "secrets": {
@@ -110,7 +110,7 @@ async function main(argv: readonly string[]): Promise<number> {
         const dryRun = flags.includes("--dry-run");
         const positionals = flags.filter((arg) => arg !== "--dry-run");
         if (positionals.length !== 1 || positionals[0] === undefined) throw new AosError("Usage: aos github ruleset <owner/repo> [--dry-run]");
-        applyProtectionRuleset(parseRepoSlug(positionals[0]), dryRun);
+        applyProtectionRuleset(parseRepoSlug(positionals[0]), dryRun, hostEnv);
         if (!dryRun) console.log(`aos: force pushes and deletions are now blocked in ${positionals[0]}.`);
         return 0;
       }
@@ -148,12 +148,12 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 }
 
-async function imageUpdate(args: readonly string[]): Promise<number> {
+async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv): Promise<number> {
   const checkOnly = args.includes("--check");
   const assumeYes = args.includes("--yes");
   const unknown = args.filter((arg) => arg !== "--check" && arg !== "--yes");
   if (unknown.length > 0) throw new AosError("Usage: aos image update [--check] [--yes]");
-  const checks = checkLatestVersions();
+  const checks = checkLatestVersions(readDockerfilePins(), hostEnv);
   console.log(formatUpdatePlan(checks));
   const updates = new Map(checks.filter((c) => c.updateAvailable).map((c) => [c.pin.pkg, c.latest as string]));
   if (updates.size === 0) {
@@ -165,8 +165,7 @@ async function imageUpdate(args: readonly string[]): Promise<number> {
     console.log("aos: leaving the Dockerfile unchanged.");
     return 0;
   }
-  applyDockerfilePins(updates);
-  return buildImage(hostIds(), []);
+  return updateDockerfilePins(updates, () => buildImage(hostIds(), []));
 }
 
 try {
