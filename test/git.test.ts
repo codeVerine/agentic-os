@@ -24,8 +24,10 @@ describe("safeDirectoryEnv", () => {
   after(() => rmSync(base, { recursive: true, force: true }));
 
   const otherOwner = { GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" };
+  // A system or global `safe.directory = *` (GitHub's runner images set one) would trust every repository.
+  const noHostConfig = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const status = (dir: string, env: Record<string, string>) =>
-    spawnSync("git", ["-C", dir, "status"], { encoding: "utf8", env: { ...process.env, ...otherOwner, ...env } });
+    spawnSync("git", ["-C", dir, "status"], { encoding: "utf8", env: { ...process.env, ...otherOwner, ...noHostConfig, ...env } });
 
   test("lists each path as one exact safe.directory entry", () => {
     assert.deepEqual(safeDirectoryEnv(["/home/agent/projects/app-1a2b3c4d", "/Users/me/app/.git"]), {
