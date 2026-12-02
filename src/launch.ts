@@ -148,8 +148,9 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         ? sessionGitMounts(commonDir, session, target.hostRoot, sandboxProjectRoot)
         : [{ hostPath: target.hostRoot, sandboxPath: sandboxProjectRoot }]),
       { hostPath: preCommitCache, sandboxPath: `${SANDBOX_HOME}/.cache/pre-commit` },
+      // Never mount a path inside this agent-writable directory on its own (the image links ~/.local/bin to its
+      // bin instead): an agent can swap that path for a symlink, and Docker follows it on the Mac at the next launch.
       { hostPath: developerTools, sandboxPath: `${SANDBOX_HOME}/.local/share/aos-tools` },
-      { hostPath: join(developerTools, "bin"), sandboxPath: `${SANDBOX_HOME}/.local/bin` },
       ...spec.stateMounts.map((mount) => ({
         hostPath: mount.subdir ? join(agentDir, mount.subdir) : agentDir,
         sandboxPath: mount.sandboxPath,

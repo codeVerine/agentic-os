@@ -30,8 +30,8 @@ export function protectionRuleset(): Record<string, unknown> {
   };
 }
 
-/** Creates the ruleset via the host's `gh` (the user's own admin-capable auth). */
-export function applyProtectionRuleset(slug: RepoSlug, dryRun = false): void {
+/** Creates the ruleset via the host's `gh` with the user's own environment (their admin-capable auth, including `GH_TOKEN`). */
+export function applyProtectionRuleset(slug: RepoSlug, dryRun: boolean, env: NodeJS.ProcessEnv): void {
   const endpoint = `repos/${slug.owner}/${slug.name}/rulesets`;
   const payload = JSON.stringify(protectionRuleset());
   if (dryRun) {
@@ -42,6 +42,7 @@ export function applyProtectionRuleset(slug: RepoSlug, dryRun = false): void {
     input: payload,
     encoding: "utf8",
     timeout: 20_000,
+    env,
   });
   if (result.error) throw new AosError(`gh api failed to start: ${result.error.message}`);
   if (result.status !== 0) {

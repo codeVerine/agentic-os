@@ -40,9 +40,12 @@ repository directly, the way earlier versions of `aos` always did. See "Worktree
 ## Persistent developer tools and browser
 
 Global npm installs made by an agent use `/home/agent/.local/share/aos-tools` as their npm prefix. AOS mounts
-that directory from `~/AgenticOS/state/developer-tools/` into every agent container. Its `bin` directory is also
-mounted at `~/.local/bin`, so global npm tools and binaries installed there survive container removal and later
-sessions. Install Firstmate tools when needed:
+that directory from `~/AgenticOS/state/developer-tools/` into every agent container. In the image, `~/.local/bin`
+is a link to its `bin` directory, so global npm tools and binaries installed in either place survive container
+removal and later sessions. These directories come last on `PATH`: a tool installed there adds a command, but
+never replaces the image's `git`, `gh`, `node` or agent CLIs. The directory is shared by every project and every
+agent, so a tool one session installs or changes runs in all later sessions (see
+[docs/security.md](docs/security.md#other-protections)). Install Firstmate tools when needed:
 
 ```sh
 npm install -g gh-axi && gh-axi setup hooks
@@ -82,8 +85,8 @@ there persist with the rest of the toolchain. Tmux uses `screen-256color` in the
 - macOS with Docker Desktop running. Linux with Docker should work too but is untested.
 - Node.js 24 or newer.
 - The [treehouse](https://github.com/kunchenguid/treehouse) CLI for `aos <agent>`'s worktrees.
-  `aos treehouse install` puts the pinned release in `~/AgenticOS/bin/` (no sudo); a `treehouse`
-  already on `PATH`, or `AOS_TREEHOUSE_CMD`, is used instead when the vendored one is absent.
+  `aos treehouse install` puts the pinned release in `~/AgenticOS/bin/` (no sudo). `AOS_TREEHOUSE_CMD` (a path
+  or a command on `PATH`) overrides it; without either, the `treehouse` on `PATH` is used.
   Not needed for `aos <agent> --here`. `aos doctor` and every worktree-leasing launch point at
   `aos treehouse install` and at `--here` if `treehouse` is missing.
 
@@ -191,8 +194,9 @@ own branch and its own files, without waiting on each other or on git status in 
   `prune`), so treehouse's own prune and destroy leave it alone in the meantime. Landing the work: run
    `aos worktree merge <id>` to merge it into the branch checked out in your main checkout, then
    `aos worktree rm <id>` to release the lease and delete the now-merged branch. Merge prints a grouped
-   landing review first: every changed file that will run on the Mac (hook scripts, hook-manager config,
-   `.gitattributes`, `package.json` scripts). `aos worktree prune` does
+   landing review first: every changed file that will run on the Mac (hook scripts, including those under an
+   in-tree `core.hooksPath`, hook-manager config, `.gitattributes`, `package.json` scripts and package-manager
+   config such as `.npmrc` and `.yarnrc.yml`), matched case-insensitively. `aos worktree prune` does
    both steps for every worktree that already qualifies.
 - **Resume and continue land you back in the right worktree, automatically.** Claude's `-r`/`--resume`/`-c`/
   `--continue`, Codex's `resume` subcommand, OpenCode's `-c`/`--session`, and Pi's `-c`/`-r`/`--session[-id]`

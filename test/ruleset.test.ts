@@ -26,7 +26,7 @@ describe("protection ruleset", () => {
     const original = console.log;
     console.log = (line: string) => void lines.push(line);
     try {
-      applyProtectionRuleset({ owner: "octo", name: "demo" }, true);
+      applyProtectionRuleset({ owner: "octo", name: "demo" }, true, process.env);
     } finally {
       console.log = original;
     }

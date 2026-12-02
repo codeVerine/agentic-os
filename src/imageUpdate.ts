@@ -7,18 +7,35 @@ import { AosError } from "./errors.ts";
 
 const DOCKER_DIR = fileURLToPath(new URL("../docker", import.meta.url));
 
-/** Agent CLIs pinned in docker/Dockerfile, kept in sync by test/imageUpdate.test.ts. */
 export interface AgentCliPin {
   readonly pkg: string;
   readonly version: string;
 }
 
-export const AGENT_CLI_PINS: readonly AgentCliPin[] = [
-  { pkg: "@anthropic-ai/claude-code", version: "2.1.283" },
-  { pkg: "@openai/codex", version: "0.158.0" },
-  { pkg: "opencode-ai", version: "1.18.33" },
-  { pkg: "@earendil-works/pi-coding-agent", version: "0.87.1" },
+/** Agent CLIs whose versions docker/Dockerfile pins. The Dockerfile is the only record of the versions. */
+export const AGENT_CLI_PACKAGES: readonly string[] = [
+  "@anthropic-ai/claude-code",
+  "@openai/codex",
+  "opencode-ai",
+  "@earendil-works/pi-coding-agent",
 ];
+
+const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function pinPattern(pkg: string): RegExp {
+  return new RegExp(`(${escapeRegExp(pkg)})@([^\\s\\\\]+)`);
+}
+
+/** The versions docker/Dockerfile pins now. */
+export function readDockerfilePins(dockerDir: string = DOCKER_DIR): AgentCliPin[] {
+  const path = join(dockerDir, "Dockerfile");
+  const content = readFileSync(path, "utf8");
+  return AGENT_CLI_PACKAGES.map((pkg) => {
+    const version = pinPattern(pkg).exec(content)?.[2];
+    if (!version) throw new AosError(`${pkg} is not pinned in ${path}; update the Dockerfile by hand.`);
+    return { pkg, version };
+  });
+}
 
 export interface VersionCheck {
   readonly pin: AgentCliPin;
@@ -26,11 +43,16 @@ export interface VersionCheck {
   readonly updateAvailable: boolean;
 }
 
-/** Latest published version of each pinned package via the host's npm (undefined when offline). */
-export function checkLatestVersions(pins: readonly AgentCliPin[] = AGENT_CLI_PINS): VersionCheck[] {
+/**
+ * Latest published version of each pinned package via the host's npm (undefined when offline or when npm
+ * answers with something that is not a plain version). `env` is the user's own environment, so npm sees
+ * their registry and proxy settings.
+ */
+export function checkLatestVersions(pins: readonly AgentCliPin[], env: NodeJS.ProcessEnv): VersionCheck[] {
   return pins.map((pin) => {
-    const result = spawnSync("npm", ["view", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000 });
-    const latest = result.error || result.status !== 0 ? undefined : result.stdout.trim() || undefined;
+    const result = spawnSync("npm", ["view", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000, env });
+    const output = result.error || result.status !== 0 ? "" : result.stdout.trim();
+    const latest = VERSION.test(output) ? output : undefined;
     return { pin, latest, updateAvailable: latest !== undefined && latest !== pin.version };
   });
 }
@@ -53,11 +75,33 @@ export function applyDockerfilePins(updates: ReadonlyMap<string, string>, docker
   const path = join(dockerDir, "Dockerfile");
   let content = readFileSync(path, "utf8");
   for (const [pkg, version] of updates) {
-    const pattern = new RegExp(`(${escapeRegExp(pkg)})@[^\\s\\\\]+`);
+    if (!VERSION.test(version)) throw new AosError(`Refusing to pin ${pkg} to "${version}": not a version.`);
+    const pattern = pinPattern(pkg);
     if (!pattern.test(content)) throw new AosError(`${pkg} is not pinned in ${path}; update the Dockerfile by hand.`);
     content = content.replace(pattern, `$1@${version}`);
   }
   writeFileSync(path, content);
+}
+
+/**
+ * Applies `updates`, then runs `build`. A failed or thrown build restores the previous Dockerfile: the image
+ * labels carry a hash of docker/, so new pins without a matching image would make every launch refuse the
+ * image that still works.
+ */
+export function updateDockerfilePins(updates: ReadonlyMap<string, string>, build: () => number, dockerDir: string = DOCKER_DIR): number {
+  const path = join(dockerDir, "Dockerfile");
+  const previous = readFileSync(path, "utf8");
+  applyDockerfilePins(updates, dockerDir);
+  let status: number | undefined;
+  try {
+    status = build();
+    return status;
+  } finally {
+    if (status !== 0) {
+      writeFileSync(path, previous);
+      console.error(`aos: the image build failed, so ${path} keeps its previous pins.`);
+    }
+  }
 }
 
 function escapeRegExp(value: string): string {

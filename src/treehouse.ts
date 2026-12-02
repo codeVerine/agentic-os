@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AosError } from "./errors.ts";
 import { aosRoot } from "./paths.ts";
@@ -61,10 +60,8 @@ export function resolveTreehouseCmd(explicit?: string): string {
   if (explicit) return explicit;
   const override = process.env.AOS_TREEHOUSE_CMD?.trim();
   if (override) return override;
-  if (override === undefined) {
-    // Fall through to the import-time value for callers that set the env before this module loaded.
-    if (TREEHOUSE_CMD !== "treehouse" && isExecutable(TREEHOUSE_CMD)) return TREEHOUSE_CMD;
-  }
+  // cli.ts strips AOS_TREEHOUSE_CMD from process.env, so the value captured at load is the user's choice.
+  if (override === undefined && TREEHOUSE_CMD !== "treehouse") return TREEHOUSE_CMD;
   const vendored = vendoredTreehousePath();
   if (isExecutable(vendored)) return vendored;
   return "treehouse";
@@ -179,6 +176,8 @@ export interface InstallTreehouseOptions {
   readonly binDir: string;
   readonly version?: string;
   readonly force?: boolean;
+  /** Environment for curl: the user's own, so proxy and CA settings apply. */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -195,10 +194,11 @@ export function installTreehouse(options: InstallTreehouseOptions): { path: stri
   if (!options.force && binaryMatchesVersion(treehouseVersion(dest), version)) return { path: dest, fresh: false };
   const url = treehouseDownloadUrl(version);
   mkdirSync(options.binDir, { recursive: true });
-  const tmp = mkdtempSync(join(tmpdir(), "aos-treehouse-"));
+  // Same directory as the destination, so the final rename never crosses volumes.
+  const tmp = mkdtempSync(join(options.binDir, ".treehouse-"));
   try {
     const archive = join(tmp, treehouseAssetName(version));
-    const download = spawnSync("curl", ["-fsSL", "--max-time", "120", url, "-o", archive], { encoding: "utf8", timeout: 150_000 });
+    const download = spawnSync("curl", ["-fsSL", "--max-time", "120", url, "-o", archive], { encoding: "utf8", timeout: 150_000, env: options.env });
     if (download.error || download.status !== 0) {
       throw new AosError(`downloading treehouse ${version} failed: ${(download.error?.message ?? download.stderr.trim()) || `curl exited ${download.status}`}`);
     }
