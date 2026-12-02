@@ -5,8 +5,8 @@ import { AosError } from "./errors.ts";
  * of `docker run` flags (network, cpus, ...), so this plumbs exactly what it supports today:
  * `AOS_NETWORK` (one network, or several comma-separated) detaches sessions from the default
  * bridge (which on Docker Desktop can reach the Mac's localhost), and `AOS_CPUS` caps usage.
- * Dropped capabilities, read-only roots and secret-files instead of `-e` need Sandcastle
- * support first and stay under "Deliberately skipped" in the README until then.
+ * Dropped capabilities and read-only roots need Sandcastle support first and stay under
+ * "Deliberately skipped" in the README until then.
  */
 export interface SandboxTuning {
   readonly network?: string | readonly string[];

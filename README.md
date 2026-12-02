@@ -340,7 +340,11 @@ MY_ROUTER_API_KEY=...
 `AOS_GITHUB_APP_KEY_FILE` are read by `aos` itself, never passed to a container, and are not warned about
 (see "GitHub access").
 
-A key reaches the agent as an environment variable. Agents with built-in support for the provider pick it up
+A key reaches the agent as an environment variable, but never through `docker run -e`: `aos` writes the
+agent's keys to a mode 0600 file in the launch's private run directory, and the launcher exports them and
+deletes the file before the agent starts. So keys do not show in the Mac's process list, in `docker inspect`
+or Docker Desktop, or in a container left behind after a crash. A key value cannot contain a line break. Keys
+named `HOME`, or named like a variable `aos` sets for git and GitHub access, are not passed. Agents with built-in support for the provider pick it up
 directly: OpenRouter appears in Pi's and OpenCode's model pickers as soon as `OPENROUTER_API_KEY` is set.
 For a provider an agent does not know, add it to that agent's own configuration inside its login directory,
 where it persists for every project:
@@ -502,8 +506,13 @@ What is **not** closed:
 - **`--here` is unprotected.** It runs in your own checkout with read-write access to your real `.git`, so
   every channel above applies, including the config, hooks and refs. Every `--here` launch warns as much.
   Use worktree mode for untrusted agents.
-- Docker's default network, secrets in the container environment and the other items under "Deliberately
-  skipped for now".
+- Docker's default network, the API keys in the agent's own environment (a turned agent can read and send
+  them) and the other items under "Deliberately skipped for now".
+
+**No route back to root inside the container.** The agent and everything it starts run with `no_new_privs`
+(`setpriv --no-new-privs`), and the image has no setuid or setgid binaries. The image has no `sudo`; installing
+system packages from a session was never possible and still is not. After upgrading `aos`, run
+`aos image build`: launches refuse the older image until you do.
 
 Every host git call `aos` itself makes still runs with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 Your own git commands in a project you ran `--here` in have no protection.
@@ -524,8 +533,6 @@ This is the MVP's first slice. It skips, on purpose:
   comma-separated) attaches sessions to your own networks instead of Docker's default bridge, which on
   Docker Desktop can reach services on the Mac's localhost; `AOS_CPUS` caps session CPUs
   (`aos doctor` shows both).
-- Keeping secrets out of process arguments: Sandcastle passes a launch's selected keys to `docker run -e`,
-  so they are visible to local users in the process list and in `docker inspect` while the container runs.
 - Multi-arch image publishing and CI; the image is built locally.
 
 ## Development

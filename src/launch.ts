@@ -23,6 +23,7 @@ import {
 } from "./paths.ts";
 import { projectKey } from "./registry.ts";
 import { ensureAgentStateDirs, readSecretsEnv, selectAgentEnv } from "./secrets.ts";
+import { LOAD_SECRETS_FILE, writeSecretsFile } from "./secretsfile.ts";
 import {
   createAnchorRepo,
   describeImport,
@@ -37,6 +38,7 @@ import {
 import { containerWorkdir, resolveWorktreeTarget } from "./worktree.ts";
 
 const SANDBOX_PROJECTS_DIR = `${SANDBOX_HOME}/projects`;
+const SECRETS_FILE_NAME = "agent-secrets.sh";
 
 export interface LaunchOptions {
   readonly paths: AosPaths;
@@ -103,7 +105,6 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   // The session's git directory has a `host` remote for the repository's own branches; fetching it gives the
   // agent the Mac's local and unpushed branches as host/<branch> before it starts.
   const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
-  const argv = ["sh", "-c", `cd "$1" && shift && ${fetchHost}${setup}exec "$@"`, "aos", workdir, spec.command, ...agentArgs];
 
   mkdirSync(paths.run, { recursive: true });
   const runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
@@ -132,6 +133,29 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     tokensDir: paths.githubTokens,
     notify: (message) => console.error(`aos: ${message}`),
   });
+
+  const lockedEnv = { ...github.env, ...safeDirectoryEnv(safeDirectories) };
+  const containerEnv = { ...terminalEnv(options.hostEnv), ...spec.configEnv, ...spec.launchEnv, ...lockedEnv };
+  // Keys still override the terminal and agent config, as they did as `docker run -e` pairs, but not what aos
+  // sets for git and GitHub, nor the HOME Sandcastle sets.
+  const agentSecrets = Object.fromEntries(
+    Object.entries(selectAgentEnv(spec, secrets)).filter(([name]) => name !== "HOME" && !(name in lockedEnv)),
+  );
+  writeSecretsFile(join(runDir, SECRETS_FILE_NAME), agentSecrets);
+  // setpriv sets no_new_privs for the agent and everything it starts, so no setuid binary can raise privileges.
+  const argv = [
+    "setpriv",
+    "--no-new-privs",
+    "--",
+    "sh",
+    "-c",
+    `${LOAD_SECRETS_FILE}cd "$1" && shift && ${fetchHost}${setup}exec "$@"`,
+    "aos",
+    `${markerPath}/${SECRETS_FILE_NAME}`,
+    workdir,
+    spec.command,
+    ...agentArgs,
+  ];
 
   const preCommitCache = join(paths.preCommitCache, key);
   mkdirSync(preCommitCache, { recursive: true });
@@ -174,14 +198,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       // of its own instead of the project's, whose git directory it would mount read-write.
       cwd: anchorDir ? createAnchorRepo(anchorDir) : target.hostRoot,
       branchStrategy: { type: "head" },
-      env: {
-        ...terminalEnv(options.hostEnv),
-        ...spec.configEnv,
-        ...spec.launchEnv,
-        ...selectAgentEnv(spec, secrets),
-        ...github.env,
-        ...safeDirectoryEnv(safeDirectories),
-      },
+      env: containerEnv,
     });
     return result.exitCode;
   } finally {
