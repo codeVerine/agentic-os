@@ -12,7 +12,7 @@ export const TREEHOUSE_MIN_VERSION = "v2.0.0";
 const TREEHOUSE_REPO = "kunchenguid/treehouse";
 
 /** Command name for the treehouse CLI, overridable in tests. Kept for compatibility; prefer resolveTreehouseCmd(). */
-const TREEHOUSE_CMD = process.env.AOS_TREEHOUSE_CMD ?? "treehouse";
+const TREEHOUSE_CMD = process.env.AOS_TREEHOUSE_CMD?.trim() || "treehouse";
 
 /**
  * The aos root captured when this module loads: cli.ts later strips process.env down to what

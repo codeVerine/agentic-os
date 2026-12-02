@@ -45,6 +45,10 @@ describe("agent CLI pins", () => {
     assert.equal(readFileSync(join(dir, "Dockerfile"), "utf8"), original);
     assert.throws(() => updateDockerfilePins(updates, () => { throw new Error("docker missing"); }, dir), /docker missing/);
     assert.equal(readFileSync(join(dir, "Dockerfile"), "utf8"), original);
+    const edited = "RUN npm install -g @openai/codex@0.159.0 # edited during the build\n";
+    assert.equal(updateDockerfilePins(updates, () => { writeFileSync(join(dir, "Dockerfile"), edited); return 1; }, dir), 1);
+    assert.equal(readFileSync(join(dir, "Dockerfile"), "utf8"), edited);
+    writeFileSync(join(dir, "Dockerfile"), original);
     assert.equal(updateDockerfilePins(updates, () => 0, dir), 0);
     assert.match(readFileSync(join(dir, "Dockerfile"), "utf8"), /@openai\/codex@0\.159\.0/);
   });

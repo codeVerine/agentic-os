@@ -87,20 +87,23 @@ export function applyDockerfilePins(updates: ReadonlyMap<string, string>, docker
 /**
  * Applies `updates`, then runs `build`. A failed or thrown build restores the previous Dockerfile: the image
  * labels carry a hash of docker/, so new pins without a matching image would make every launch refuse the
- * image that still works.
+ * image that still works. A Dockerfile edited during the build is left as it is, so that edit is not lost.
  */
 export function updateDockerfilePins(updates: ReadonlyMap<string, string>, build: () => number, dockerDir: string = DOCKER_DIR): number {
   const path = join(dockerDir, "Dockerfile");
   const previous = readFileSync(path, "utf8");
   applyDockerfilePins(updates, dockerDir);
+  const written = readFileSync(path, "utf8");
   let status: number | undefined;
   try {
     status = build();
     return status;
   } finally {
-    if (status !== 0) {
+    if (status !== 0 && readFileSync(path, "utf8") === written) {
       writeFileSync(path, previous);
       console.error(`aos: the image build failed, so ${path} keeps its previous pins.`);
+    } else if (status !== 0) {
+      console.error(`aos: the image build failed and ${path} changed during the build, so it was not rolled back. Restore its pins by hand.`);
     }
   }
 }
