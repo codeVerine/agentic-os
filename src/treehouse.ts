@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { AosError } from "./errors.ts";
+import { hostToolEnv } from "./hostenv.ts";
 import { aosRoot } from "./paths.ts";
 import type { WorktreeRecord } from "./registry.ts";
 
@@ -176,7 +177,7 @@ export interface InstallTreehouseOptions {
   readonly binDir: string;
   readonly version?: string;
   readonly force?: boolean;
-  /** Environment for curl: the user's own, so proxy and CA settings apply. */
+  /** The user's own environment, so curl gets their proxy and CA settings (filtered by hostToolEnv). */
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -198,7 +199,12 @@ export function installTreehouse(options: InstallTreehouseOptions): { path: stri
   const tmp = mkdtempSync(join(options.binDir, ".treehouse-"));
   try {
     const archive = join(tmp, treehouseAssetName(version));
-    const download = spawnSync("curl", ["-fsSL", "--max-time", "120", url, "-o", archive], { encoding: "utf8", timeout: 150_000, env: options.env });
+    // -q (first) skips ~/.curlrc, so a stray `insecure` or output option there cannot apply to a binary that runs on the Mac.
+    const download = spawnSync("curl", ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", url, "-o", archive], {
+      encoding: "utf8",
+      timeout: 150_000,
+      env: hostToolEnv("curl", options.env ?? process.env),
+    });
     if (download.error || download.status !== 0) {
       throw new AosError(`downloading treehouse ${version} failed: ${(download.error?.message ?? download.stderr.trim()) || `curl exited ${download.status}`}`);
     }

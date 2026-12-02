@@ -8,6 +8,7 @@ import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AosError } from "./errors.ts";
 import { ensurePrivateDir } from "./fsutil.ts";
+import { hostToolEnv } from "./hostenv.ts";
 import {
   type AppInstallation,
   type GithubAppConfig,
@@ -62,7 +63,11 @@ function defaultOpenUrl(url: string): void {
 }
 
 function ghLogin(env: NodeJS.ProcessEnv): string | undefined {
-  const result = spawnSync("gh", ["api", "user", "--jq", ".login"], { encoding: "utf8", env, timeout: 15_000 });
+  const result = spawnSync("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"], {
+    encoding: "utf8",
+    env: hostToolEnv("gh", env),
+    timeout: 15_000,
+  });
   const login = result.status === 0 ? result.stdout.trim() : "";
   return LOGIN.test(login) ? login : undefined;
 }

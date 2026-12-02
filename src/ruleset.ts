@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { AosError } from "./errors.ts";
+import { hostToolEnv } from "./hostenv.ts";
 
 /**
  * Branch protection for agent write access: the aos GitHub App's token carries contents write,
@@ -44,7 +45,7 @@ export function applyProtectionRuleset(slug: RepoSlug, dryRun: boolean, env: Nod
     input: payload,
     encoding: "utf8",
     timeout: 20_000,
-    env,
+    env: hostToolEnv("gh", env),
   });
   if (result.error) throw new AosError(`gh api failed to start: ${result.error.message}`);
   if (result.status !== 0) {

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { AosError } from "./errors.ts";
+import { hostToolEnv } from "./hostenv.ts";
 
 const DOCKER_DIR = fileURLToPath(new URL("../docker", import.meta.url));
 
@@ -45,13 +46,19 @@ export interface VersionCheck {
 
 /**
  * Latest published version of each pinned package via the host's npm (undefined when offline or when npm
- * answers with something that is not a plain version). `env` is the user's own environment, so npm sees
- * their registry and proxy settings. `--global` skips the current project's `.npmrc`: it may be agent-written,
- * and npm expands `${VAR}` in it, so a registry URL there could carry a host credential to any server.
+ * answers with something that is not a plain version). npm sees the user's registry, auth, CA and proxy
+ * settings. `--global` and `cwd: "/"` keep it away from the current project's `.npmrc` and `package.json`: they
+ * may be agent-written, and npm expands `${VAR}` in `.npmrc`, so a registry URL there could carry a host
+ * credential to any server. `--no-json` keeps a user `json=true` from changing the output.
  */
 export function checkLatestVersions(pins: readonly AgentCliPin[], env: NodeJS.ProcessEnv): VersionCheck[] {
   return pins.map((pin) => {
-    const result = spawnSync("npm", ["view", "--global", "--no-json", `${pin.pkg}@latest`, "version"], { encoding: "utf8", timeout: 20_000, env });
+    const result = spawnSync("npm", ["view", "--global", "--no-json", `${pin.pkg}@latest`, "version"], {
+      encoding: "utf8",
+      timeout: 20_000,
+      cwd: "/",
+      env: hostToolEnv("npm", env),
+    });
     const output = result.error || result.status !== 0 ? "" : result.stdout.trim();
     const latest = VERSION.test(output) ? output : undefined;
     return { pin, latest, updateAvailable: latest !== undefined && latest !== pin.version };

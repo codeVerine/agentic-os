@@ -42,6 +42,55 @@ export function sandcastleHostEnv(hostEnv: NodeJS.ProcessEnv, home = homedir()):
   return env;
 }
 
+const HOST_TOOL_BASE_VARS = [
+  "HOME",
+  "LANG",
+  "LOGNAME",
+  "PATH",
+  "SHELL",
+  "TMPDIR",
+  "USER",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+];
+
+const HOST_TOOL_VARS = {
+  // GH_HOST, GH_ENTERPRISE_TOKEN, GH_REPO and GH_DEBUG are left out: aos only ever talks to github.com.
+  gh: ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"],
+  // Registry, auth file, CA and proxy only; output and mode settings (json, parseable, global, NODE_OPTIONS) are left out.
+  npm: [
+    "NODE_EXTRA_CA_CERTS",
+    "npm_config_registry",
+    "npm_config_userconfig",
+    "npm_config_cafile",
+    "npm_config_proxy",
+    "npm_config_https_proxy",
+    "npm_config_noproxy",
+    "npm_config_strict_ssl",
+  ],
+  curl: ["CURL_CA_BUNDLE"],
+} as const;
+
+export type HostTool = keyof typeof HOST_TOOL_VARS;
+
+/**
+ * Environment for a tool aos runs on the Mac on the user's behalf (`gh`, `npm`, `curl`): the user's own
+ * paths, locale, auth, CA and proxy settings, and nothing that can retarget the host or change the output
+ * format aos parses. Names match case-insensitively, as proxies and npm settings are read in either case.
+ */
+export function hostToolEnv(tool: HostTool, hostEnv: NodeJS.ProcessEnv): Record<string, string> {
+  const kept = new Set([...HOST_TOOL_BASE_VARS, ...HOST_TOOL_VARS[tool]].map((name) => name.toLowerCase()));
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(hostEnv)) {
+    if (value !== undefined && (kept.has(key.toLowerCase()) || key.startsWith("LC_"))) env[key] = value;
+  }
+  return env;
+}
+
 /** Replaces process.env in place; child processes spawned afterwards inherit only `env`. */
 export function replaceProcessEnv(env: Record<string, string>): void {
   for (const key of Object.keys(process.env)) delete process.env[key];
