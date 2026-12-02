@@ -30,7 +30,7 @@ describe("protection ruleset", () => {
     } finally {
       console.log = original;
     }
-    assert.match(lines.join("\n"), /gh api --method POST repos\/octo\/demo\/rulesets/);
+    assert.match(lines.join("\n"), /gh api --hostname github\.com --method POST repos\/octo\/demo\/rulesets/);
     assert.match(lines.join("\n"), /non_fast_forward/);
   });
 });

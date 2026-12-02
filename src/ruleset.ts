@@ -34,11 +34,13 @@ export function protectionRuleset(): Record<string, unknown> {
 export function applyProtectionRuleset(slug: RepoSlug, dryRun: boolean, env: NodeJS.ProcessEnv): void {
   const endpoint = `repos/${slug.owner}/${slug.name}/rulesets`;
   const payload = JSON.stringify(protectionRuleset());
+  // The aos App lives on github.com; without this a GH_HOST for an Enterprise server would protect a same-named repository there.
+  const args = ["api", "--hostname", "github.com", "--method", "POST", endpoint, "--input", "-"];
   if (dryRun) {
-    console.log(`gh api --method POST ${endpoint} --input - <<'JSON'\n${payload}\nJSON`);
+    console.log(`gh ${args.join(" ")} <<'JSON'\n${payload}\nJSON`);
     return;
   }
-  const result = spawnSync("gh", ["api", "--method", "POST", endpoint, "--input", "-"], {
+  const result = spawnSync("gh", args, {
     input: payload,
     encoding: "utf8",
     timeout: 20_000,
