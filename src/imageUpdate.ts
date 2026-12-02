@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { AosError } from "./errors.ts";
@@ -52,12 +52,13 @@ export interface VersionCheck {
  * credential to any server. `--no-json` keeps a user `json=true` from changing the output.
  */
 export function checkLatestVersions(pins: readonly AgentCliPin[], env: NodeJS.ProcessEnv): VersionCheck[] {
+  const npmEnv = npmLookupEnv(env);
   return pins.map((pin) => {
     const result = spawnSync("npm", ["view", "--global", "--no-json", `${pin.pkg}@latest`, "version"], {
       encoding: "utf8",
       timeout: 20_000,
       cwd: "/",
-      env: hostToolEnv("npm", env),
+      env: npmEnv,
     });
     const output = result.error || result.status !== 0 ? "" : result.stdout.trim();
     const latest = VERSION.test(output) ? output : undefined;
@@ -113,6 +114,18 @@ export function updateDockerfilePins(updates: ReadonlyMap<string, string>, build
       console.error(`aos: the image build failed and ${path} changed during the build, so it was not rolled back. Restore its pins by hand.`);
     }
   }
+}
+
+/**
+ * The npm environment with the directory of the Node running aos first on PATH, so `npm` (and its
+ * `#!/usr/bin/env node`) come from the installation the caller already selected. Version managers such as asdf
+ * pick Node by directory, and from "/" their shims find none. Without an npm next to that Node, PATH falls through
+ * to the user's own `npm`.
+ */
+export function npmLookupEnv(hostEnv: NodeJS.ProcessEnv, nodePath: string = process.execPath): Record<string, string> {
+  const env = hostToolEnv("npm", hostEnv);
+  env.PATH = [dirname(nodePath), env.PATH].filter(Boolean).join(delimiter);
+  return env;
 }
 
 function escapeRegExp(value: string): string {

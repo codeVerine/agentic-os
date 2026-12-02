@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
-import { AGENT_CLI_PACKAGES, applyDockerfilePins, formatUpdatePlan, readDockerfilePins, updateDockerfilePins } from "../src/imageUpdate.ts";
+import { AGENT_CLI_PACKAGES, applyDockerfilePins, formatUpdatePlan, npmLookupEnv, readDockerfilePins, updateDockerfilePins } from "../src/imageUpdate.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-image-update-")));
 after(() => rmSync(base, { recursive: true, force: true }));
@@ -71,6 +71,13 @@ describe("agent CLI pins", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "Dockerfile"), "RUN npm install -g something-else@1.0.0\n");
     assert.throws(() => applyDockerfilePins(new Map([["@openai/codex", "0.159.0"]]), dir), /not pinned/);
+  });
+
+  test("npm lookups prefer the Node installation running aos, then the user's PATH", () => {
+    const env = npmLookupEnv({ PATH: "/usr/local/bin:/usr/bin", NPM_CONFIG_JSON: "true" }, "/opt/asdf/installs/nodejs/24.1.0/bin/node");
+    assert.equal(env.PATH, "/opt/asdf/installs/nodejs/24.1.0/bin:/usr/local/bin:/usr/bin");
+    assert.equal(env.NPM_CONFIG_JSON, undefined);
+    assert.equal(npmLookupEnv({}, "/opt/node/bin/node").PATH, "/opt/node/bin");
   });
 
   test("formatUpdatePlan shows upgrades, up-to-date and offline states", () => {
