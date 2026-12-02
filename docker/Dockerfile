@@ -72,6 +72,9 @@ RUN npm install -g playwright@1.64.0 \
 RUN mkdir -p /etc/codex \
   && printf 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n' > /etc/codex/config.toml
 
+# Keep Codex's startup update check off even if user or project config enables it.
+RUN printf 'check_for_update_on_startup = false\n' > /etc/codex/requirements.toml
+
 COPY codex-refresh.mjs aos-github.mjs /usr/local/lib/aos/
 
 # GitHub access: git asks aos on the Mac for a one-repository token through this
@@ -118,7 +121,9 @@ ENV LANG=en_US.UTF-8 \
     CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH=/usr/local/bin/aos-chromium \
     CHROME_DEVTOOLS_AXI_CHROME_ARGS="--no-sandbox --disable-dev-shm-usage" \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright \
-    DISABLE_AUTOUPDATER=1
+    DISABLE_AUTOUPDATER=1 \
+    OPENCODE_DISABLE_AUTOUPDATE=1 \
+    PI_SKIP_VERSION_CHECK=1
 
 USER ${AGENT_UID}:${AGENT_GID}
 WORKDIR /home/agent

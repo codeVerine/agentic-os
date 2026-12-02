@@ -37,6 +37,16 @@ repository directly, the way earlier versions of `aos` always did. See "Worktree
   shared by every project, so the Mac's own agent logins are never touched, and a token refreshed in a
   container never logs the Mac's own tools out.
 
+## Agent CLI updates
+
+Use `aos image update` to change the versions of Claude Code, Codex, OpenCode and Pi pinned in
+`aos-dev:local`. The image disables Claude Code's background auto-updater, Codex's startup update check,
+OpenCode's automatic update checks and Pi's latest-version check. Do not run the agents' own upgrade
+commands inside the container.
+
+If you already have an image, run `aos image build` after upgrading aos to pick up these settings.
+Changes to `docker/` invalidate the image's context hash, even when the CLI versions have not changed.
+
 ## Persistent developer tools and browser
 
 Global npm installs made by an agent use `/home/agent/.local/share/aos-tools` as their npm prefix. AOS mounts
@@ -509,7 +519,7 @@ This is the MVP's first slice. It skips, on purpose:
   fresh per-session clones. Two opt-ins exist today: `AOS_NETWORK` (one network, or several
   comma-separated) attaches sessions to your own networks instead of Docker's default bridge, which on
   Docker Desktop can reach services on the Mac's localhost; `AOS_CPUS` caps session CPUs
-  (`aos doctor` shows both). `aos image update` keeps the pinned agent CLIs current.
+  (`aos doctor` shows both).
 - Keeping secrets out of process arguments: Sandcastle passes a launch's selected keys to `docker run -e`,
   so they are visible to local users in the process list and in `docker inspect` while the container runs.
 - Multi-arch image publishing and CI; the image is built locally.
