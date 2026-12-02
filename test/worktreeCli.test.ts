@@ -30,6 +30,7 @@ writeFileSync(
   `#!/bin/sh
 echo "$@" >> "${treehouseLog}"
 echo "$TREEHOUSE_ROOT" >> "${treehouseRootLog}"
+[ "$1" = "--root" ] && shift 2
 case "$1" in
   get) printf '{"path":"%s","lease_id":"fake-lease"}\\n' "$AOS_FAKE_LEASE_PATH" ;;
   return)

@@ -328,10 +328,7 @@ describe("locateProject on an aos-style worktree", () => {
   after(() => rmSync(base, { recursive: true, force: true }));
 
   test("a freshly leased-and-branched worktree resolves like any other linked worktree", () => {
-    const main = join(base, "repo");
-    mkdirSync(main);
-    execFileSync("git", ["init", "--quiet", main]);
-    execFileSync("git", ["-C", main, "commit", "--quiet", "--allow-empty", "-m", "init"]);
+    const main = initCommittedRepo(join(base, "repo"));
     const worktree = join(base, "repo-leased");
     execFileSync("git", ["-C", main, "worktree", "add", "--quiet", "--detach", worktree]);
     execFileSync("git", ["-C", worktree, "checkout", "-q", "-b", "aos/claude/test-id"]);
