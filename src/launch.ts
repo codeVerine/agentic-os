@@ -22,6 +22,7 @@ import {
   sharedGitDirMount,
 } from "./paths.ts";
 import { projectKey } from "./registry.ts";
+import { redactSandboxEnv, type SandboxProviderWithCreate } from "./sandboxenv.ts";
 import { ensureAgentStateDirs, readSecretsEnv, selectAgentEnv } from "./secrets.ts";
 import { LOAD_SECRETS_FILE, writeSecretsFile } from "./secretsfile.ts";
 import {
@@ -161,7 +162,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   mkdirSync(preCommitCache, { recursive: true });
 
   const tuning = sandboxTuning(options.hostEnv);
-  const sandbox = docker({
+  const sandbox = redactSandboxEnv(docker({
     imageName: IMAGE,
     containerUid: ids.uid,
     containerGid: ids.gid,
@@ -183,7 +184,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       { hostPath: runDir, sandboxPath: markerPath },
       { hostPath: spoolDir, sandboxPath: containerSpoolDir },
     ],
-  });
+  }) as SandboxProviderWithCreate, Object.keys(agentSecrets));
 
   const sync =
     session && target.branch
