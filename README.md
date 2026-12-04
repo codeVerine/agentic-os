@@ -343,7 +343,12 @@ MY_ROUTER_API_KEY=...
 A key reaches the agent as an environment variable, but never through `docker run -e`: `aos` writes the
 agent's keys to a mode 0600 file in the launch's private run directory, and the launcher exports them and
 deletes the file before the agent starts. So keys do not show in the Mac's process list, in `docker inspect`
-or Docker Desktop, or in a container left behind after a crash. A key value cannot contain a line break. Keys
+or Docker Desktop, or in a container left behind after a crash once the launcher has deleted the file. If
+`aos` is killed with `SIGKILL` after Docker starts but before that deletion, the exit handler cannot run and
+the plaintext file remains on the Mac. `aos doctor --clean` removes stopped containers only; it does not
+remove the file. Once the interrupted launch is gone, check the private
+`AOS_ROOT/state/run/<agent>-*/agent-secrets.sh` files and delete any that are left, along with their run
+directories. A key value cannot contain a line break. Keys
 named `HOME`, or named like a variable `aos` sets for git and GitHub access, are not passed. Agents with built-in support for the provider pick it up
 directly: OpenRouter appears in Pi's and OpenCode's model pickers as soon as `OPENROUTER_API_KEY` is set.
 For a provider an agent does not know, add it to that agent's own configuration inside its login directory,
