@@ -118,6 +118,22 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
 
 ## Other protections
 
+- **No privilege escalation in the container.** The launcher runs the agent under `setpriv --no-new-privs`,
+  so the agent and every process it starts have `NoNewPrivs: 1`, and the image build strips every setuid and
+  setgid bit (`su`, `mount`, `passwd` and the rest). The agent user stays the agent user.
+- **API keys stay out of `docker run`.** A launch's selected keys go into a mode 0600 file in its private run
+  directory, not `docker run -e`. The launcher sources the file and deletes it before the agent starts, so
+  the keys are not in the Mac's process list, `docker inspect`, Docker Desktop or a failed `docker run`'s
+  error text, and a leftover container has no keys from that point on. If `aos` is killed with `SIGKILL`
+  after Docker starts but before the deletion, the exit handler cannot run and the plaintext file stays in
+  the host's private `AOS_ROOT/state/run/<agent>-*/` directory (0700 directory, 0600 file), which is
+  bind-mounted into the container. `aos doctor --clean` removes stopped containers only, not that host copy:
+  once the interrupted launch is gone, check that directory and remove any leftover `agent-secrets.sh` or
+  run directory. The keys are still in the agent's own environment: a turned agent can read and use them.
+  This holds when a project's `.sandcastle/.env` sets the same key: Sandcastle merges that file itself, so
+  aos removes the selected keys at the Docker provider boundary (`src/sandboxenv.ts`). The file is shell
+  code, so names are checked and values single-quoted (`src/secretsfile.ts`); a value with a line break is
+  refused.
 - **Mount sources the container cannot redirect.** Docker follows a symlink in a bind mount's host path. So aos
   never mounts a path that lies inside another read-write mount: the container could replace it with a
   symlink to any Mac directory, and the next launch would mount that directory read-write. The shared

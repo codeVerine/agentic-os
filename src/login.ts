@@ -28,6 +28,8 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
     `aos-login-${spec.name}-${randomBytes(4).toString("hex")}`,
     "--user",
     `${ids.uid}:${ids.gid}`,
+    "--security-opt",
+    "no-new-privileges",
     "--workdir",
     SANDBOX_HOME,
     ...Object.keys(containerEnv).flatMap((key) => ["--env", key]),

@@ -127,6 +127,10 @@ ENV LANG=en_US.UTF-8 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     PI_SKIP_VERSION_CHECK=1
 
+# No setuid or setgid binaries (su, mount, passwd, ...): the agent user has no route back to root, even from a
+# process aos did not start under setpriv --no-new-privs. Kept as the last root step so it covers every package.
+RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+
 USER ${AGENT_UID}:${AGENT_GID}
 WORKDIR /home/agent
 ENTRYPOINT ["sleep", "infinity"]
