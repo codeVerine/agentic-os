@@ -29,10 +29,12 @@ repository directly, the way earlier versions of `aos` always did. See "Worktree
   also pull, push and open pull requests for that one project's repository, and nothing else on GitHub.
 - Each launch starts its own throwaway container and removes it when the session ends: on a normal exit, when
   the agent exits non-zero, and on Ctrl-C, `SIGTERM` or a closed terminal (`SIGHUP`). `aos` finds the
-  container by a per-launch mount, so it never touches another session's container. A launch whose `aos`
-  process is killed with `SIGKILL`, or whose Mac loses power, cannot clean up and leaves its container
-  behind; `aos doctor --clean` removes the stopped ones (see "Commands"). A launch killed while its container
-  is still being created can also leave a container that `doctor` does not list; remove it with `docker rm`.
+  container by a per-launch label, so it never touches another session's container. Each container's main
+  process watches a heartbeat file `aos` touches while it runs: if the `aos` process is killed with
+  `SIGKILL`, or a removal fails, the heartbeat stops and the container stops and removes itself within
+  about 35 seconds. A launch killed while its container is still being created can also leave a container
+  that `doctor` does not list; remove it with `docker rm`. `aos doctor` warns about any running aos
+  containers, and `aos doctor --clean` removes the stopped ones (see "Commands").
 - Each agent logs in once, inside a container. That login is stored under `~/AgenticOS/secrets/<agent>/` and
   shared by every project, so the Mac's own agent logins are never touched, and a token refreshed in a
   container never logs the Mac's own tools out.
@@ -342,13 +344,16 @@ MY_ROUTER_API_KEY=...
 
 A key reaches the agent as an environment variable, but never through `docker run -e` or the container's
 configuration: `aos` writes the launch's environment to a mode 0600 `session.env` file in its private run
-directory and passes it to `docker exec --env-file` when the agent starts. Only `HOME` is set on `docker run`.
-So keys do not show in the Mac's process list, in `docker inspect` or Docker Desktop, or in a `docker run`
-error message. `aos` removes the file and stops the container on a normal exit or a caught signal. If `aos`
-is killed with `SIGKILL` (or the Mac loses power), neither can run: a stopped container is left for
-`aos doctor --clean`, which removes containers only, and the plaintext file stays in the private run
-directory. Once the interrupted launch is gone, check `AOS_ROOT/state/run/<agent>-*/session.env` and delete
-any leftover files and their run directories. A key value cannot contain a line break. The environment file
+directory and passes it to `docker exec --env-file` when the agent starts. Only `HOME` is set to a value on `docker run` (proxy variables are set empty, so a proxy with credentials
+in the Docker CLI's own config is never injected into the container). So keys do not show in the Mac's
+process list, in `docker inspect` or Docker Desktop, or in a `docker run` error message. The exec wrapper
+unlinks the env file before the agent starts, and `aos` removes it again on any failure path, so plaintext
+keys sit on disk for seconds. `aos` stops the container on a normal exit or a caught signal. If `aos` is
+killed with `SIGKILL` before the agent starts (or the Mac loses power), the container stops itself (see
+above) while the plaintext file can stay in the private run directory. Once the interrupted launch is
+gone, check `AOS_ROOT/state/run/<agent>-*/session-env/session.env` and delete any leftover files and
+their run directories. A key value cannot contain a line break, and one line over 64 KiB is refused (Docker's
+`--env-file` parser limit). The environment file
 is created exclusively and only the launch's own variables are read from it. Agents with built-in support
 for the provider pick keys up directly: OpenRouter appears in Pi's and OpenCode's model pickers as soon as
 `OPENROUTER_API_KEY` is set.

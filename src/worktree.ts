@@ -17,6 +17,13 @@ import {
 } from "./sessiongit.ts";
 import { assertTreehouseInstalled, leaseWorktree, liveHolderPid, returnWorktree, treehouseStatus } from "./treehouse.ts";
 
+/** A lease `resolveWorktreeTarget` created for this launch, present only on the fresh-lease path. */
+export interface FreshLease {
+  readonly id: string;
+  readonly leaseId: string;
+  readonly poolRoot: string;
+}
+
 export interface WorktreeTarget {
   readonly hostRoot: string;
   readonly sandboxName: string;
@@ -25,6 +32,8 @@ export interface WorktreeTarget {
   readonly subdir: string;
   /** The worktree session's private git directory; absent when the agent runs in the project's own checkout. */
   readonly session?: SessionGit;
+  /** Set only when this launch leased the worktree itself, so a setup failure before the agent starts can roll it back. */
+  readonly freshLease?: FreshLease;
 }
 
 /**
@@ -116,7 +125,14 @@ export async function resolveWorktreeTarget(
       activePid: process.pid,
     };
     await withRegistryLock(paths, key, (records) => ({ records: [...records, record], value: undefined }));
-    return { hostRoot: record.worktreePath, sandboxName: record.sandboxName, branch: record.branch, subdir: project.subdir, session };
+    return {
+      hostRoot: record.worktreePath,
+      sandboxName: record.sandboxName,
+      branch: record.branch,
+      subdir: project.subdir,
+      session,
+      freshLease: { id, leaseId: lease.leaseId, poolRoot: paths.treehouse },
+    };
   } catch (error) {
     removeSessionGitDir(session);
     releaseUnregisteredLease(project.root, lease, paths.treehouse, branchCreated ? branch : undefined);
@@ -200,6 +216,25 @@ async function ensureSessionGitDir(paths: AosPaths, key: string, record: Worktre
   });
   console.error(`aos: ${record.branch} now runs with a private git directory, started from its current commit ${tip.slice(0, 7)}.`);
   return session;
+}
+
+/**
+ * Undoes a lease this launch created when later setup failed before the agent started: drops its
+ * registry record, removes its private git directory, returns the lease and deletes its branch.
+ * A target without `freshLease` (a claimed or existing worktree) is left untouched, so a failed
+ * resume never returns a lease that predates the launch. Failures are reported, never thrown, so
+ * they cannot mask the setup error that triggered the rollback.
+ */
+export async function rollbackFreshWorktree(paths: AosPaths, key: string, mainRoot: string, target: WorktreeTarget): Promise<void> {
+  const fresh = target.freshLease;
+  if (!fresh || !target.branch || !target.session) return;
+  try {
+    await withRegistryLock(paths, key, (records) => ({ records: records.filter((r) => r.id !== fresh.id), value: undefined }));
+  } catch (error) {
+    console.error(`aos: cleanup after a failed launch: ${(error as Error).message}`);
+  }
+  removeSessionGitDir(target.session);
+  releaseUnregisteredLease(mainRoot, { path: target.hostRoot, leaseId: fresh.leaseId }, fresh.poolRoot, target.branch);
 }
 
 /** Undoes a lease whose setup failed before it was registered, so the pool never leaks it. */

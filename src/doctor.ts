@@ -11,6 +11,7 @@ import {
   imageProblem,
   leftoverContainers,
   removeContainers,
+  runningLaunchContainers,
 } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { githubSetup } from "./github.ts";
@@ -77,6 +78,15 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
     const config = imageConfig();
     const problem = imageProblem(config, hostIds(), contextHash());
     report(problem ? "fail" : "ok", "image", problem ?? `${IMAGE} (user ${config?.User})`);
+
+    const running = runningLaunchContainers();
+    if (running.length > 0) {
+      report(
+        "warn",
+        "containers",
+        `${running.length} running aos container${running.length === 1 ? "" : "s"}: a live launch keeps its container until the agent exits; one whose host aos died stops by itself within about 30 seconds. Running containers are never removed here`,
+      );
+    }
 
     const leftovers = leftoverContainers();
     if (leftovers.length === 0) {

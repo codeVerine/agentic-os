@@ -124,16 +124,23 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
   bit (`su`, `mount`, `passwd` and the rest). The agent user stays the agent user.
 - **API keys stay out of `docker run` and the container's configuration.** A launch's environment, including
   its selected keys, goes into a mode 0600 `session.env` file created exclusively in its private run
-  directory, and reaches the agent through `docker exec --env-file`. The only variable on `docker run` is
-  `HOME`. So keys are not in the Mac's process list, `docker inspect`, Docker Desktop or a failed
-  `docker run`'s error text, and a leftover container holds none. On a normal exit or a caught signal aos
-  removes the file and stops the container. If `aos` is killed with `SIGKILL` (or the Mac loses power),
-  neither runs: the plaintext file stays in the host's private `AOS_ROOT/state/run/<agent>-*/` directory
-  (0700 directory, 0600 file), and a stopped container is left behind. `aos doctor --clean` removes stopped
-  containers only, not that host copy: once the interrupted launch is gone, check that directory and remove
-  any leftover `session.env` or run directory. The keys are still in the agent's own environment: a turned
-  agent can read and use them. Variable names are validated and values with line breaks or NUL are refused,
-  since Docker would otherwise split them into a second variable. No project env file is read by aos's
+  directory, and reaches the agent through `docker exec --env-file`. Only the env file's own private directory
+  is mounted into the container, read-write, so the exec wrapper can unlink the file before the agent starts;
+  `aos` also unlinks it on failure paths before the final Git sync. The only variable set to a value on
+  `docker run` is `HOME`: proxy variables are set empty, because the Docker CLI otherwise injects the proxies
+  from its own config file (credentials included) into every container it creates and into `docker inspect`.
+  So keys are not in the Mac's process list, `docker inspect`, Docker Desktop or a failed
+  `docker run`'s error text, and a leftover container holds none. The container's main process is a watchdog
+  on a heartbeat file `aos` touches every few seconds (mounted read-only): on a normal exit or a caught signal
+  aos removes the container directly, and if that removal fails or `aos` is killed with `SIGKILL`, the stale
+  heartbeat stops the container within about 35 seconds and `--rm` removes it. `aos doctor` warns about
+  running aos containers (never removing them) and `--clean` removes stopped ones. A `SIGKILL` before the
+  agent starts (or a power loss) can still leave the plaintext file in the host's private
+  `AOS_ROOT/state/run/<agent>-*/session-env/` directory (0700 directory, 0600 file): once the interrupted
+  launch is gone, check that directory and remove any leftover `session.env` or run directory. The keys are
+  still in the agent's own environment: a turned agent can read and use them. Variable names are validated,
+  values with line breaks or NUL are refused (Docker would otherwise split them into a second variable), and
+  a line over 64 KiB is refused (Docker's `--env-file` parser limit). No project env file is read by aos's
   Docker layer, so a key in a project's `.sandcastle/.env` cannot enter the container from that route.
 - **Mount sources the container cannot redirect.** Docker follows a symlink in a bind mount's host path. So aos
   never mounts a path that lies inside another read-write mount: the container could replace it with a

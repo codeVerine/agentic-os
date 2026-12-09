@@ -115,11 +115,28 @@ export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
 /** Label on every container aos starts for a launch, holding that launch's random id. */
 export const LAUNCH_LABEL = "aos.launch";
 
-/** Force-removes the launch's container, running or stopped. Synchronous so it can run in an exit handler. */
-export function removeLaunchContainers(launchId: string): void {
-  const found = dockerSync(["ps", "-aq", "--no-trunc", "--filter", `label=${LAUNCH_LABEL}=${launchId}`]);
-  const ids = found.ok ? found.stdout.split("\n").filter(Boolean) : [];
-  if (ids.length > 0) dockerSync(["rm", "-f", ...ids]);
+/**
+ * Force-removes the launch's container, running or stopped. Synchronous so it can run in an exit handler.
+ * Returns a problem naming the launch when Docker could not list or remove it, so a failed cleanup is
+ * reported instead of silently leaving a container behind.
+ */
+export function removeLaunchContainers(launchId: string): string | undefined {
+  const label = `${LAUNCH_LABEL}=${launchId}`;
+  const found = dockerSync(["ps", "-aq", "--no-trunc", "--filter", `label=${label}`]);
+  if (!found.ok) return `Could not remove the container for launch ${launchId}: docker ps failed (${found.stderr || "no error given"})`;
+  const ids = found.stdout.split("\n").filter(Boolean);
+  if (ids.length === 0) return undefined;
+  const removed = dockerSync(["rm", "-f", ...ids]);
+  return removed.ok ? undefined : `Could not remove the container for launch ${launchId}: docker rm failed (${removed.stderr || "no error given"})`;
+}
+
+/**
+ * Running containers carrying the launch label. A live launch keeps one while its agent runs, so Doctor
+ * only reports these; a running container whose host aos died is stopped by its liveness watchdog.
+ */
+export function runningLaunchContainers(): string[] {
+  const result = dockerSync(["ps", "-aq", "--no-trunc", "--filter", `label=${LAUNCH_LABEL}`, "--filter", "status=running"]);
+  return result.ok ? result.stdout.split("\n").filter(Boolean) : [];
 }
 
 /**

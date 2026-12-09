@@ -15,6 +15,7 @@ describe("hookSafeGitEnv", () => {
       GIT_CONFIG_VALUE_0: "/dev/null",
       GIT_CONFIG_KEY_1: "core.fsmonitor",
       GIT_CONFIG_VALUE_1: "false",
+      GIT_CONFIG_PARAMETERS: "",
     });
   });
 });
@@ -36,6 +37,7 @@ describe("safeDirectoryEnv", () => {
       GIT_CONFIG_VALUE_0: "/home/agent/projects/app-1a2b3c4d",
       GIT_CONFIG_KEY_1: "safe.directory",
       GIT_CONFIG_VALUE_1: "/Users/me/app/.git",
+      GIT_CONFIG_PARAMETERS: "",
     });
   });
 
@@ -46,6 +48,17 @@ describe("safeDirectoryEnv", () => {
     assert.match(status(trusted, {}).stderr, /dubious ownership/);
     assert.equal(status(trusted, safeDirectoryEnv([trusted])).status, 0);
     assert.match(status(other, safeDirectoryEnv([trusted])).stderr, /dubious ownership/);
+  });
+
+  test("an ambient GIT_CONFIG_PARAMETERS cannot widen the safe.directory list", () => {
+    const trusted = initRepo(join(base, "params-trusted"));
+    const other = initRepo(join(base, "params-other"));
+    // Git reads GIT_CONFIG_PARAMETERS after the numbered entries: left set, it trusts `other` too.
+    const hostile = { ...safeDirectoryEnv([trusted]), GIT_CONFIG_PARAMETERS: "'safe.directory=*'" };
+    assert.equal(status(other, hostile).status, 0);
+    // safeDirectoryEnv clears the channel, so only the listed repository is trusted.
+    assert.match(status(other, safeDirectoryEnv([trusted])).stderr, /dubious ownership/);
+    assert.equal(status(trusted, safeDirectoryEnv([trusted])).status, 0);
   });
 });
 

@@ -28,6 +28,16 @@ export function newLaunchId(): string {
 }
 
 /**
+ * Proxy variables the Docker CLI fills from its own config file (`proxies` in config.json, credentials
+ * included) for every container it creates, unless the caller already set them. aos sets each one empty:
+ * an explicit empty value wins over the CLI's, so no credential lands in the container's configuration.
+ * A proxy the user wants an agent to use still arrives through the session env file.
+ */
+export const PROXY_ENV_NAMES = [
+  "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+] as const;
+
+/**
  * Flags for every container aos runs the image in.
  *
  * - `--init`: the image's entrypoint never reaps orphaned processes, and their zombies count against the PID limit.
@@ -35,15 +45,46 @@ export function newLaunchId(): string {
  *   container: every mount point already exists or is a directory Docker creates, so there is no root `chown` step.
  * - `--security-opt no-new-privileges`: no process can gain privileges through setuid or file capabilities.
  * - `--pids-limit`: see DEFAULT_PIDS_LIMIT.
+ * - empty proxy variables: see PROXY_ENV_NAMES.
  */
 export function hardeningArgs(pidsLimit: number): string[] {
-  return ["--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", String(pidsLimit)];
+  return [
+    "--init",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    String(pidsLimit),
+    ...PROXY_ENV_NAMES.flatMap((name) => ["--env", `${name}=`]),
+  ];
 }
 
+/** Container path of the host directory aos touches to prove the host launcher is still alive. */
+export const LIVENESS_DIR = "/mnt/aos-liveness";
+export const LIVENESS_FILE = `${LIVENESS_DIR}/alive`;
+/** Seconds without a heartbeat touch before the watchdog stops the container. */
+export const LIVENESS_STALE_SECONDS = 30;
+
 /**
- * `docker run` flags for an agent session. The container only idles (the image's entrypoint is
- * `sleep infinity`); the agent is started into it with `docker exec`, so no secret is ever part of
- * these arguments or of the container's configuration.
+ * The container's main process: exits when the host's heartbeat file goes stale, so `--rm` removes
+ * the container. Ties the container's lifetime to the host `aos` process: if aos is killed, the
+ * heartbeat stops and the container stops instead of idling forever. The heartbeat is on a read-only
+ * mount and only aos touches it, so nothing in the container can keep it fresh.
+ */
+export function watchdogScript(): string {
+  return `f=${LIVENESS_FILE}; while [ -f "$f" ]; do m=$(stat -c %Y "$f" 2>/dev/null) || break; [ $(( $(date +%s) - m )) -le ${LIVENESS_STALE_SECONDS} ] || break; sleep 5; done`;
+}
+
+/** Container path of the directory holding only the session env file, mounted read-write so the exec wrapper can unlink it. */
+export const SESSION_ENV_MOUNT = "/mnt/aos-session-env";
+export const SESSION_ENV_FILE = `${SESSION_ENV_MOUNT}/session.env`;
+
+/**
+ * `docker run` flags for an agent session. The container's main process is the liveness watchdog (see
+ * `watchdogScript`); the agent is started into it with `docker exec`, so no secret is ever part of
+ * these arguments or of the container's configuration. The launch mounts a fresh heartbeat file at
+ * LIVENESS_DIR, which aos touches while it runs.
  */
 export function runArgs(container: SessionContainer): string[] {
   const { tuning } = container;
@@ -68,6 +109,9 @@ export function runArgs(container: SessionContainer): string[] {
     container.workdir,
     ...container.mounts.flatMap((mount) => ["--mount", mountSpec(mount)]),
     container.image,
+    "sh",
+    "-c",
+    watchdogScript(),
   ];
 }
 
@@ -88,17 +132,34 @@ export function execArgs(name: string, envFile: string, argv: readonly string[],
   return ["exec", tty ? "-it" : "-i", "--env-file", envFile, name, ...argv];
 }
 
+/**
+ * The agent's `docker exec` argv: a wrapper that unlinks the session env file (already loaded into this
+ * process's environment by Docker) and only then starts the agent, so the plaintext keys exist on disk
+ * for seconds, not the whole session. `launchPrefix` is the optional `fetch && setup &&` chain.
+ */
+export function agentExecArgv(workdir: string, launchPrefix: string, command: string, args: readonly string[]): string[] {
+  return ["sh", "-c", `rm -f "$1" && shift && cd "$1" && shift && ${launchPrefix}exec "$@"`, "aos", SESSION_ENV_FILE, workdir, command, ...args];
+}
+
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Longest serialized env-file line Docker's parser accepts: its scanner's default 64 KiB token limit. */
+export const MAX_ENV_LINE_BYTES = 64 * 1024;
 
 /**
  * Contents of a `docker exec --env-file`. Docker takes each value literally up to the end of its line,
- * so a value with a line break would split into a second variable and is refused instead.
+ * so a value with a line break would split into a second variable and is refused instead. A line over
+ * Docker's scanner limit would make the whole exec fail with a generic error, so it is refused here,
+ * naming only the variable.
  */
 export function envFileText(env: Readonly<Record<string, string>>): string {
   return Object.entries(env)
     .map(([name, value]) => {
       if (!ENV_NAME.test(name)) throw new AosError(`"${name}" is not a valid environment variable name.`);
       if (/[\r\n\0]/.test(value)) throw new AosError(`The value of ${name} contains a line break, which aos cannot pass into the container.`);
+      if (Buffer.byteLength(`${name}=${value}`, "utf8") > MAX_ENV_LINE_BYTES) {
+        throw new AosError(`The value of ${name} is too large for docker exec --env-file (one line over 64 KiB). Shorten it or split it across variables.`);
+      }
       return `${name}=${value}\n`;
     })
     .join("");

@@ -63,7 +63,7 @@ function treehouseCalls(): string[] {
   return existsSync(treehouseLog) ? readFileSync(treehouseLog, "utf8").trim().split("\n") : [];
 }
 
-const { resolveWorktreeTarget } = await import("../src/worktree.ts");
+const { resolveWorktreeTarget, rollbackFreshWorktree } = await import("../src/worktree.ts");
 const { projectKey, withRegistryLock, readRegistry } = await import("../src/registry.ts");
 const { worktreeCommand } = await import("../src/worktreeCli.ts");
 // cli.ts strips process.env before any treehouse call; treehouse must still see the host's pool root.
@@ -431,6 +431,30 @@ describe("resolveWorktreeTarget", () => {
     assert.equal(existsSync(join(r.paths.gitdirs, r.key)) ? readdirSync(join(r.paths.gitdirs, r.key)).length : 0, 0);
     const branches = execFileSync("git", ["-C", r.main, "branch", "--list", "aos/*"], { encoding: "utf8" });
     assert.equal(branches.trim(), "");
+  });
+
+  test("rollbackFreshWorktree returns a fresh lease and removes its record, branch and git directory", async () => {
+    const { r, target, slot, session } = await leaseSession("rollback-fresh");
+    assert.ok(target.freshLease);
+    const callsBefore = treehouseCalls().length;
+
+    await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+
+    assert.deepEqual(readRegistry(r.paths, r.key), []);
+    assert.equal(existsSync(session.gitDir), false);
+    assert.equal(execFileSync("git", ["-C", r.main, "branch", "--list", target.branch as string], { encoding: "utf8" }).trim(), "");
+    assert.ok(treehouseCalls().slice(callsBefore).some((call) => call.includes(`return ${slot}`)));
+  });
+
+  test("rollbackFreshWorktree leaves a claimed (non-fresh) lease untouched", async () => {
+    const { r, target, session } = await leaseSession("rollback-claimed");
+    const callsBefore = treehouseCalls().length;
+
+    await rollbackFreshWorktree(r.paths, r.key, r.main, { ...target, freshLease: undefined });
+
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(session.gitDir), true);
+    assert.equal(treehouseCalls().slice(callsBefore).some((call) => call.includes(" return ")), false);
   });
 
   test("an explicit claude session id that ran in the main checkout resumes there instead of leasing", async () => {

@@ -1,11 +1,32 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
-import { attach, envFileText, execArgs, exitCodeOf, mountSpec, runArgs, sessionEnv, type SessionContainer, writeEnvFile } from "../src/container.ts";
-import { leftoverContainers, removeContainers, removeLaunchContainers } from "../src/docker.ts";
+import {
+  agentExecArgv,
+  attach,
+  envFileText,
+  execArgs,
+  exitCodeOf,
+  hardeningArgs,
+  LIVENESS_FILE,
+  MAX_ENV_LINE_BYTES,
+  mountSpec,
+  PROXY_ENV_NAMES,
+  runArgs,
+  SESSION_ENV_FILE,
+  sessionEnv,
+  type SessionContainer,
+  watchdogScript,
+  writeEnvFile,
+} from "../src/container.ts";
+import { leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers } from "../src/docker.ts";
+import { AGENT_SPECS } from "../src/agents.ts";
+import { aosPaths } from "../src/paths.ts";
+import { projectKey, readRegistry } from "../src/registry.ts";
+import { initCommittedRepo } from "./helpers.ts";
 
 // A fake docker on PATH records every call, answers `ps` from FAKE_DOCKER_PS and ends `exec` with
 // FAKE_DOCKER_EXEC_STATUS or FAKE_DOCKER_EXEC_SIGNAL, so the commands can be checked without a Docker daemon.
@@ -22,7 +43,8 @@ echo "$@" >> "${callLog}"
 case "$1" in
   exec) if [ -n "$FAKE_DOCKER_EXEC_SIGNAL" ]; then kill -s "$FAKE_DOCKER_EXEC_SIGNAL" $$; fi
     exit "\${FAKE_DOCKER_EXEC_STATUS:-0}" ;;
-  ps) printf '%s' "$FAKE_DOCKER_PS" ;;
+  ps) if [ -n "$FAKE_DOCKER_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
+    printf '%s' "$FAKE_DOCKER_PS" ;;
   rm) shift; status=0
     for arg in "$@"; do
       case "$arg" in
@@ -36,6 +58,12 @@ esac
 `,
 );
 chmodSync(join(binDir, "docker"), 0o755);
+// Captured before the fake docker shadows PATH, for the Docker-backed smoke test below.
+const realDocker = ((): string | undefined => {
+  const result = spawnSync("which", ["docker"], { encoding: "utf8" });
+  const path = result.stdout?.trim();
+  return result.status === 0 && path ? path : undefined;
+})();
 process.env.PATH = `${binDir}:${process.env.PATH}`;
 
 function calls(): string[] {
@@ -45,6 +73,7 @@ function calls(): string[] {
 beforeEach(() => {
   rmSync(callLog, { force: true });
   delete process.env.FAKE_DOCKER_PS;
+  delete process.env.FAKE_DOCKER_PS_FAIL;
   delete process.env.FAKE_DOCKER_RM_FAIL;
   delete process.env.FAKE_DOCKER_EXEC_STATUS;
   delete process.env.FAKE_DOCKER_EXEC_SIGNAL;
@@ -53,14 +82,25 @@ beforeEach(() => {
 describe("removeLaunchContainers", () => {
   test("force-removes exactly the containers labelled with the launch id", () => {
     process.env.FAKE_DOCKER_PS = "aaa111\nbbb222\n";
-    removeLaunchContainers("0123456789ab");
+    assert.equal(removeLaunchContainers("0123456789ab"), undefined);
     assert.deepEqual(calls(), ["ps -aq --no-trunc --filter label=aos.launch=0123456789ab", "rm -f aaa111 bbb222"]);
   });
 
   test("removes nothing when the container is already gone", () => {
     process.env.FAKE_DOCKER_PS = "";
-    removeLaunchContainers("0123456789ab");
+    assert.equal(removeLaunchContainers("0123456789ab"), undefined);
     assert.deepEqual(calls(), ["ps -aq --no-trunc --filter label=aos.launch=0123456789ab"]);
+  });
+
+  test("reports the launch when docker cannot list its containers", () => {
+    process.env.FAKE_DOCKER_PS_FAIL = "1";
+    assert.match(removeLaunchContainers("0123456789ab") ?? "", /Could not remove the container for launch 0123456789ab: docker ps failed \(Error: daemon down\)/);
+  });
+
+  test("reports the launch when docker cannot remove its container", () => {
+    process.env.FAKE_DOCKER_PS = "aaa111\n";
+    process.env.FAKE_DOCKER_RM_FAIL = "aaa111";
+    assert.match(removeLaunchContainers("0123456789ab") ?? "", /Could not remove the container for launch 0123456789ab: docker rm failed/);
   });
 });
 
@@ -83,6 +123,12 @@ describe("leftoverContainers", () => {
   test("removeContainers counts only the removals docker confirms and surfaces its error", () => {
     process.env.FAKE_DOCKER_RM_FAIL = "exit02";
     assert.deepEqual(removeContainers(["dead01", "exit02"]), { removed: 1, error: "Error: No such container: exit02" });
+  });
+
+  test("runningLaunchContainers lists running launch-labelled containers only", () => {
+    process.env.FAKE_DOCKER_PS = "run01\nrun02\n";
+    assert.deepEqual(runningLaunchContainers(), ["run01", "run02"]);
+    assert.deepEqual(calls(), ["ps -aq --no-trunc --filter label=aos.launch --filter status=running"]);
   });
 });
 
@@ -109,7 +155,7 @@ describe("runArgs", () => {
   test("starts a detached, self-removing, labelled container with every hardening flag", () => {
     const args = runArgs(session);
     assert.deepEqual(args.slice(0, 3), ["run", "-d", "--rm"]);
-    assert.equal(args.at(-1), "aos-dev:local");
+    assert.deepEqual(args.slice(args.indexOf("aos-dev:local")), ["aos-dev:local", "sh", "-c", watchdogScript()]);
     assert.ok(args.includes("--init"));
     assert.deepEqual(valuesOf(args, "--name"), ["aos-claude-0123456789ab"]);
     assert.deepEqual(valuesOf(args, "--label"), ["aos.launch=0123456789ab"]);
@@ -119,10 +165,21 @@ describe("runArgs", () => {
     assert.deepEqual(valuesOf(args, "--pids-limit"), ["4096"]);
     assert.deepEqual(valuesOf(args, "--user"), ["501:20"]);
     assert.deepEqual(valuesOf(args, "--workdir"), ["/home/agent/projects/app-1a2b3c4d"]);
-    assert.deepEqual(valuesOf(args, "--env"), ["HOME=/home/agent"]);
+    assert.deepEqual(valuesOf(args, "--env"), ["HOME=/home/agent", ...PROXY_ENV_NAMES.map((name) => `${name}=`)]);
     for (const flag of ["--privileged", "--cpus", "--memory", "--memory-swap", "--network", "-v", "--volume", "-e", "--env-file"]) {
       assert.equal(args.includes(flag), false, flag);
     }
+  });
+
+  test("the main process is a watchdog on the host heartbeat, not an idle sleep", () => {
+    assert.match(watchdogScript(), new RegExp(`f=${LIVENESS_FILE.replaceAll("/", "\\/")}; while \\[ -f "\\$f" \\]`));
+    assert.match(watchdogScript(), /stat -c %Y/);
+  });
+
+  test("suppresses docker CLI proxy injection with explicit empty values", () => {
+    const args = hardeningArgs(4096);
+    assert.deepEqual(valuesOf(args, "--env"), PROXY_ENV_NAMES.map((name) => `${name}=`));
+    for (const args2 of [args, runArgs(session)]) assert.equal(args2.some((arg) => arg.includes("proxy.invalid")), false);
   });
 
   test("mounts each path once, read-only where asked", () => {
@@ -178,6 +235,14 @@ describe("session environment", () => {
     for (const name of ["", "1A", "A B", "A=B", "A-B"]) assert.throws(() => envFileText({ [name]: "x" }), /not a valid environment variable name/);
   });
 
+  test("refuses a line over docker env-file scanner limit, by UTF-8 bytes", () => {
+    // `K=` is 2 bytes: exactly 64 KiB of line passes, one more byte does not, multibyte included.
+    assert.equal(envFileText({ K: "a".repeat(MAX_ENV_LINE_BYTES - 2) }).length, MAX_ENV_LINE_BYTES + 1);
+    assert.throws(() => envFileText({ K: "a".repeat(MAX_ENV_LINE_BYTES - 1) }), /value of K is too large.*64 KiB/);
+    assert.equal(envFileText({ K: "\u00e9".repeat((MAX_ENV_LINE_BYTES - 2) / 2) }).length, (MAX_ENV_LINE_BYTES - 2) / 2 + 3);
+    assert.throws(() => envFileText({ K: `${"\u00e9".repeat((MAX_ENV_LINE_BYTES - 2) / 2)}\u00e9` }), /value of K is too large/);
+  });
+
   // Inert fixtures only: no real key names or values. These sources model a user who put HOME and
   // aos-owned Git/GitHub names in a secrets file or config; none may change the container's identity.
   const sources = {
@@ -189,11 +254,13 @@ describe("session environment", () => {
       HOME: "/tmp/from-secrets",
       GIT_CONFIG_COUNT: "9",
       GIT_CONFIG_KEY_0: "core.fsmonitor",
+      GIT_CONFIG_PARAMETERS: "'safe.directory=/evil'",
       AOS_GITHUB_SPOOL: "/tmp/from-secrets-spool",
     },
     locked: {
       GIT_CONFIG_COUNT: "1",
       GIT_CONFIG_KEY_0: "safe.directory",
+      GIT_CONFIG_PARAMETERS: "",
       AOS_GITHUB_SPOOL: "/mnt/aos-github",
     },
   };
@@ -201,9 +268,10 @@ describe("session environment", () => {
   test("does not let launch, config or secret values replace HOME or aos-owned locked values", () => {
     const env = sessionEnv(sources);
     assert.equal("HOME" in env, false);
-    assert.deepEqual(valuesOf(runArgs(session), "--env"), ["HOME=/home/agent"]);
+    assert.deepEqual(valuesOf(runArgs(session), "--env").filter((v) => v.startsWith("HOME=")), ["HOME=/home/agent"]);
     assert.equal(env.GIT_CONFIG_COUNT, "1");
     assert.equal(env.GIT_CONFIG_KEY_0, "safe.directory");
+    assert.equal(env.GIT_CONFIG_PARAMETERS, "");
     assert.equal(env.AOS_GITHUB_SPOOL, "/mnt/aos-github");
   });
 
@@ -213,6 +281,34 @@ describe("session environment", () => {
     assert.equal(env.CLAUDE_CONFIG_DIR, "/home/agent/.claude");
     assert.equal(env.CLAUDE_CODE_SANDBOXED, "1");
     assert.equal(env.TERM, "xterm-256color");
+  });
+});
+
+describe("agentExecArgv", () => {
+  test("unlinks the env file before exec'ing the agent, ahead of fetch and setup", () => {
+    assert.deepEqual(agentExecArgv("/home/agent/projects/app", "(git fetch -q host >/dev/null 2>&1 || true) && ", "claude", ["--resume"]), [
+      "sh",
+      "-c",
+      `rm -f "$1" && shift && cd "$1" && shift && (git fetch -q host >/dev/null 2>&1 || true) && exec "$@"`,
+      "aos",
+      SESSION_ENV_FILE,
+      "/home/agent/projects/app",
+      "claude",
+      "--resume",
+    ]);
+  });
+
+  test("the wrapper really removes the file before the command body runs", () => {
+    const dir = join(base, "exec-wrapper");
+    mkdirSync(join(dir, "work"), { recursive: true });
+    const envPath = join(dir, "session.env");
+    writeFileSync(envPath, "KEY=secret\n");
+    const marker = join(dir, "ran");
+    const argv = agentExecArgv(join(dir, "work"), "", "sh", ["-c", `test ! -e ${envPath} && touch ${marker}`]).map((a) => (a === SESSION_ENV_FILE ? envPath : a));
+    const result = spawnSync("sh", argv.slice(1), { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(envPath), false);
+    assert.equal(existsSync(marker), true);
   });
 });
 
@@ -306,5 +402,108 @@ describe("cleanupOnExit", () => {
     const result = run(marker, "release();");
     assert.equal(result.status, 0);
     assert.equal(cleanedCount(marker), 1);
+  });
+});
+
+describe("real Docker exec process", () => {
+  // The hermetic tests above assert flag strings; this one (where Docker is available) checks the process
+  // that actually runs commands: host UID/GID, NoNewPrivs, empty CapBnd, and no proxy credentials from
+  // the Docker CLI config in the container's inspectable configuration. Skips when Docker cannot run.
+  test(
+    "exec runs hardened, and CLI proxy credentials never reach container config",
+    { timeout: 300_000 },
+    (t) => {
+      if (!realDocker) {
+        t.skip("docker CLI not found");
+        return;
+      }
+      const version = spawnSync(realDocker, ["version", "--format", "{{.Server.Version}}"], { encoding: "utf8" });
+      if (version.status !== 0) {
+        t.skip("docker daemon not reachable");
+        return;
+      }
+      const pull = spawnSync(realDocker, ["pull", "-q", "alpine:latest"], { encoding: "utf8", timeout: 180_000 });
+      if (pull.status !== 0) {
+        t.skip("could not pull the smoke-test image");
+        return;
+      }
+      const dir = join(base, "docker-smoke");
+      mkdirSync(join(dir, "liveness"), { recursive: true });
+      mkdirSync(join(dir, "work"), { recursive: true });
+      mkdirSync(join(dir, "config"), { recursive: true });
+      writeFileSync(join(dir, "liveness", "alive"), "");
+      writeFileSync(
+        join(dir, "config", "config.json"),
+        JSON.stringify({ proxies: { default: { httpProxy: "http://user:s3cr3t@proxy.invalid:8080", httpsProxy: "http://user:s3cr3t@proxy.invalid:8080" } } }),
+      );
+      const savedConfig = process.env.DOCKER_CONFIG;
+      const savedHost = process.env.DOCKER_HOST;
+      process.env.DOCKER_CONFIG = join(dir, "config");
+      if (!savedHost) {
+        const socket = ["/var/run/docker.sock", join(homedir(), ".docker", "run", "docker.sock")].find((p) => existsSync(p));
+        if (socket) process.env.DOCKER_HOST = `unix://${socket}`;
+      }
+      const ids = hostIds();
+      const name = `aos-smoke-${ids.uid}`;
+      const container: SessionContainer = {
+        launchId: "smoke0000000",
+        name,
+        image: "alpine:latest",
+        ids,
+        workdir: "/work",
+        mounts: [
+          { hostPath: join(dir, "work"), sandboxPath: "/work" },
+          { hostPath: join(dir, "liveness"), sandboxPath: "/mnt/aos-liveness", readonly: true },
+        ],
+        tuning: { pidsLimit: 4096 },
+      };
+      try {
+        spawnSync(realDocker, ["rm", "-f", name], { encoding: "utf8" });
+        const run = spawnSync(realDocker, runArgs(container), { encoding: "utf8", timeout: 60_000 });
+        assert.equal(run.status, 0, `docker run failed: ${run.stderr}`);
+        const envFile = join(dir, "session.env");
+        writeEnvFile(envFile, {});
+        const exec = spawnSync(
+          realDocker,
+          execArgs(name, envFile, ["sh", "-c", 'echo uid=$(id -u) gid=$(id -g); grep -E "^(NoNewPrivs|CapBnd):" /proc/self/status'], false),
+          { encoding: "utf8", timeout: 60_000 },
+        );
+        assert.equal(exec.status, 0, `docker exec failed: ${exec.stderr}`);
+        assert.match(exec.stdout, new RegExp(`uid=${ids.uid} gid=${ids.gid}`));
+        assert.match(exec.stdout, /NoNewPrivs:\s+1/);
+        assert.match(exec.stdout, /CapBnd:\s+0000000000000000/);
+        const inspect = spawnSync(realDocker, ["inspect", name, "--format", "{{json .Config.Env}}"], { encoding: "utf8" });
+        assert.equal(inspect.status, 0, inspect.stderr);
+        const env = JSON.parse(inspect.stdout) as string[];
+        assert.equal(env.some((v) => v.includes("s3cr3t") || v.includes("proxy.invalid")), false, env.join(" "));
+        assert.ok(env.includes("HTTP_PROXY="), env.join(" "));
+      } finally {
+        spawnSync(realDocker, ["rm", "-f", name], { encoding: "utf8" });
+        if (savedConfig === undefined) delete process.env.DOCKER_CONFIG;
+        else process.env.DOCKER_CONFIG = savedConfig;
+        if (savedHost === undefined) delete process.env.DOCKER_HOST;
+        else process.env.DOCKER_HOST = savedHost;
+      }
+    },
+  );
+});
+
+describe("launch tuning validation", () => {
+  test("invalid tuning fails before any worktree lease: registry and branches unchanged", async () => {
+    const treehouseLog = join(base, "launch-treehouse.log");
+    const fakeTreehouse = join(base, "launch-fake-treehouse");
+    writeFileSync(fakeTreehouse, `#!/bin/sh\necho "$@" >> "${treehouseLog}"\nprintf '{"path":"%s","lease_id":"x"}\\n' "${join(base, "nowhere")}"\n`);
+    chmodSync(fakeTreehouse, 0o755);
+    process.env.AOS_TREEHOUSE_CMD = fakeTreehouse;
+    const { launchAgent } = await import("../src/launch.ts");
+    const repo = initCommittedRepo(join(base, "launch-tuning-repo"));
+    const paths = aosPaths(join(base, "launch-tuning-root"));
+    mkdirSync(paths.secrets, { recursive: true });
+    const spec = AGENT_SPECS.find((s) => s.name === "claude");
+    assert.ok(spec);
+    await assert.rejects(launchAgent(spec, [], { paths, cwd: repo, hostEnv: { AOS_MEMORY: "bogus" } }), /AOS_MEMORY/);
+    assert.equal(existsSync(treehouseLog), false);
+    assert.deepEqual(readRegistry(paths, projectKey(repo)), []);
+    assert.equal(spawnSync("git", ["-C", repo, "branch", "--list", "aos/*"], { encoding: "utf8" }).stdout.trim(), "");
   });
 });

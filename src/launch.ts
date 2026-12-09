@@ -1,7 +1,19 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
-import { attach, execArgs, type Mount, newLaunchId, sessionEnv, setGitIdentity, startContainer, writeEnvFile } from "./container.ts";
+import {
+  agentExecArgv,
+  attach,
+  execArgs,
+  LIVENESS_DIR,
+  type Mount,
+  newLaunchId,
+  SESSION_ENV_MOUNT,
+  sessionEnv,
+  setGitIdentity,
+  startContainer,
+  writeEnvFile,
+} from "./container.ts";
 import { applyDefaults } from "./defaults.ts";
 import { assertImageMatchesHost, hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
@@ -31,7 +43,7 @@ import {
   syncSession,
   watchForChange,
 } from "./sessiongit.ts";
-import { containerWorkdir, resolveWorktreeTarget } from "./worktree.ts";
+import { containerWorkdir, resolveWorktreeTarget, rollbackFreshWorktree } from "./worktree.ts";
 
 const SANDBOX_PROJECTS_DIR = `${SANDBOX_HOME}/projects`;
 /** Container path of the launch's GitHub token spool directory. */
@@ -46,6 +58,8 @@ export interface LaunchOptions {
 
 export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions): Promise<number> {
   const { paths } = options;
+  // Validated before anything else: a tuning typo must fail before a worktree lease is taken.
+  const tuning = sandboxTuning(options.hostEnv);
   const here = rawArgs.includes("--here");
   const agentArgs = rawArgs.filter((arg) => arg !== "--here");
   const project = locateProject(options.cwd);
@@ -76,90 +90,115 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     );
   }
 
-  // Agents key transcripts, trust and memory by working directory, so every project gets its own container path.
-  const sandboxProjectRoot = `${SANDBOX_PROJECTS_DIR}/${target.sandboxName}`;
-  await spec.trustProject?.(agentDir, sandboxProjectRoot);
-  const workdir = containerWorkdir(sandboxProjectRoot, target.hostRoot, target.subdir);
-  const setup = spec.launchSetup ? `${spec.launchSetup} && ` : "";
-  const { session } = target;
   const key = projectKey(project.root);
-  const commonDir = gitCommonDir(project.root);
-  if (session) {
-    const problems = hookRunnerProblems({ commonDir, worktreePath: target.hostRoot, sessionHooksDir: join(session.gitDir, "hooks") });
-    for (const problem of problems) console.error(`aos: ${problem}`);
-  }
-  // A worktree session mounts its own git directory instead of the shared one, so that is what git must trust.
-  const sharedGitDir = sharedGitDirMount(target.hostRoot);
-  const safeDirectories = session
-    ? [sandboxProjectRoot, session.gitDir]
-    : sharedGitDir === undefined
-      ? [sandboxProjectRoot]
-      : [sandboxProjectRoot, sharedGitDir];
-  // The session's git directory has a `host` remote for the repository's own branches; fetching it gives the
-  // agent the Mac's local and unpushed branches as host/<branch> before it starts.
-  const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
-  const argv = ["sh", "-c", `cd "$1" && shift && ${fetchHost}${setup}exec "$@"`, "aos", workdir, spec.command, ...agentArgs];
-
-  mkdirSync(paths.run, { recursive: true });
-  // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.
-  const runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
-  const spoolDir = mkdtempSync(join(paths.run, "github-"));
-  const launchId = newLaunchId();
-  const containerName = `aos-${spec.name}-${launchId}`;
-  const finish = cleanupOnExit(() => {
-    removeLaunchContainers(launchId);
-    rmSync(runDir, { recursive: true, force: true });
-    rmSync(spoolDir, { recursive: true, force: true });
-  });
-  const launchScopedMounts = spec.launchScopedDirs.map((sandboxPath) => {
-    const hostPath = join(runDir, basename(sandboxPath));
-    mkdirSync(hostPath);
-    return { hostPath, sandboxPath };
-  });
-
-  const github = prepareGithubAccess({
-    secrets,
-    repoRoot: target.hostRoot,
-    pinFile: join(paths.githubRepos, `${key}.json`),
-    spoolDir,
-    containerSpoolDir: CONTAINER_SPOOL_DIR,
-    tokensDir: paths.githubTokens,
-    notify: (message) => console.error(`aos: ${message}`),
-  });
-
-  const preCommitCache = join(paths.preCommitCache, key);
-  mkdirSync(preCommitCache, { recursive: true });
-
-  const mounts: Mount[] = [
-    ...(session
-      ? sessionGitMounts(commonDir, session, target.hostRoot, sandboxProjectRoot)
-      : [
-          { hostPath: target.hostRoot, sandboxPath: sandboxProjectRoot },
-          // A linked worktree's .git file names its git directory inside the shared one by host path.
-          ...(sharedGitDir === undefined ? [] : [{ hostPath: sharedGitDir, sandboxPath: sharedGitDir }]),
-        ]),
-    { hostPath: preCommitCache, sandboxPath: `${SANDBOX_HOME}/.cache/pre-commit` },
-    // Never mount a path inside this agent-writable directory on its own (the image links ~/.local/bin to its
-    // bin instead): an agent can swap that path for a symlink, and Docker follows it on the Mac at the next launch.
-    { hostPath: developerTools, sandboxPath: `${SANDBOX_HOME}/.local/share/aos-tools` },
-    ...spec.stateMounts.map((mount) => ({
-      hostPath: mount.subdir ? join(agentDir, mount.subdir) : agentDir,
-      sandboxPath: mount.sandboxPath,
-    })),
-    ...launchScopedMounts,
-    { hostPath: spoolDir, sandboxPath: CONTAINER_SPOOL_DIR },
-  ];
-  const tuning = sandboxTuning(options.hostEnv);
-  const identity = { name: gitOrEmpty(project.root, "config", "user.name"), email: gitOrEmpty(project.root, "config", "user.email") };
-
-  const sync =
-    session && target.branch
-      ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
-      : undefined;
+  let github: ReturnType<typeof prepareGithubAccess> | undefined;
+  let sync: ReturnType<typeof startSessionSync> | undefined;
+  let release: (() => void) | undefined;
+  let envFile: string | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let exitCode = 0;
+  let failure: unknown;
   try {
+    // Agents key transcripts, trust and memory by working directory, so every project gets its own container path.
+    const sandboxProjectRoot = `${SANDBOX_PROJECTS_DIR}/${target.sandboxName}`;
+    await spec.trustProject?.(agentDir, sandboxProjectRoot);
+    const workdir = containerWorkdir(sandboxProjectRoot, target.hostRoot, target.subdir);
+    const setup = spec.launchSetup ? `${spec.launchSetup} && ` : "";
+    const { session } = target;
+    const commonDir = gitCommonDir(project.root);
+    if (session) {
+      const problems = hookRunnerProblems({ commonDir, worktreePath: target.hostRoot, sessionHooksDir: join(session.gitDir, "hooks") });
+      for (const problem of problems) console.error(`aos: ${problem}`);
+    }
+    // A worktree session mounts its own git directory instead of the shared one, so that is what git must trust.
+    const sharedGitDir = sharedGitDirMount(target.hostRoot);
+    const safeDirectories = session
+      ? [sandboxProjectRoot, session.gitDir]
+      : sharedGitDir === undefined
+        ? [sandboxProjectRoot]
+        : [sandboxProjectRoot, sharedGitDir];
+    // The session's git directory has a `host` remote for the repository's own branches; fetching it gives the
+    // agent the Mac's local and unpushed branches as host/<branch> before it starts.
+    const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
+    const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, agentArgs);
+
+    mkdirSync(paths.run, { recursive: true });
+    // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.
+    const runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
+    const spoolDir = mkdtempSync(join(paths.run, "github-"));
+    // The container's watchdog stops it when this heartbeat goes stale, tying its lifetime to this process.
+    const livenessDir = join(runDir, "liveness");
+    mkdirSync(livenessDir);
+    const heartbeatFile = join(livenessDir, "alive");
+    writeFileSync(heartbeatFile, "");
+    heartbeat = setInterval(() => {
+      try {
+        utimesSync(heartbeatFile, new Date(), new Date());
+      } catch {
+        // The container is already gone; the watchdog will stop it.
+      }
+    }, 5_000);
+    heartbeat.unref();
+    const sessionEnvDir = join(runDir, "session-env");
+    mkdirSync(sessionEnvDir);
+    envFile = join(sessionEnvDir, "session.env");
+    const launchId = newLaunchId();
+    const containerName = `aos-${spec.name}-${launchId}`;
+    release = cleanupOnExit(() => {
+      const problem = removeLaunchContainers(launchId);
+      if (problem) console.error(`aos: ${problem}`);
+      rmSync(runDir, { recursive: true, force: true });
+      rmSync(spoolDir, { recursive: true, force: true });
+    });
+    const launchScopedMounts = spec.launchScopedDirs.map((sandboxPath) => {
+      const hostPath = join(runDir, basename(sandboxPath));
+      mkdirSync(hostPath);
+      return { hostPath, sandboxPath };
+    });
+
+    github = prepareGithubAccess({
+      secrets,
+      repoRoot: target.hostRoot,
+      pinFile: join(paths.githubRepos, `${key}.json`),
+      spoolDir,
+      containerSpoolDir: CONTAINER_SPOOL_DIR,
+      tokensDir: paths.githubTokens,
+      notify: (message) => console.error(`aos: ${message}`),
+    });
+
+    const preCommitCache = join(paths.preCommitCache, key);
+    mkdirSync(preCommitCache, { recursive: true });
+
+    const mounts: Mount[] = [
+      ...(session
+        ? sessionGitMounts(commonDir, session, target.hostRoot, sandboxProjectRoot)
+        : [
+            { hostPath: target.hostRoot, sandboxPath: sandboxProjectRoot },
+            // A linked worktree's .git file names its git directory inside the shared one by host path.
+            ...(sharedGitDir === undefined ? [] : [{ hostPath: sharedGitDir, sandboxPath: sharedGitDir }]),
+          ]),
+      { hostPath: preCommitCache, sandboxPath: `${SANDBOX_HOME}/.cache/pre-commit` },
+      // Never mount a path inside this agent-writable directory on its own (the image links ~/.local/bin to its
+      // bin instead): an agent can swap that path for a symlink, and Docker follows it on the Mac at the next launch.
+      { hostPath: developerTools, sandboxPath: `${SANDBOX_HOME}/.local/share/aos-tools` },
+      ...spec.stateMounts.map((mount) => ({
+        hostPath: mount.subdir ? join(agentDir, mount.subdir) : agentDir,
+        sandboxPath: mount.sandboxPath,
+      })),
+      ...launchScopedMounts,
+      { hostPath: spoolDir, sandboxPath: CONTAINER_SPOOL_DIR },
+      { hostPath: livenessDir, sandboxPath: LIVENESS_DIR, readonly: true },
+      // Only the env file's own directory, so the exec wrapper can unlink the file before the agent starts.
+      { hostPath: sessionEnvDir, sandboxPath: SESSION_ENV_MOUNT },
+    ];
+    const identity = { name: gitOrEmpty(project.root, "config", "user.name"), email: gitOrEmpty(project.root, "config", "user.email") };
+
+    sync =
+      session && target.branch
+        ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
+        : undefined;
     startContainer({ launchId, name: containerName, image: IMAGE, ids, workdir: sandboxProjectRoot, mounts, tuning });
     setGitIdentity(containerName, identity);
-    const envFile = join(runDir, "session.env");
     writeEnvFile(
       envFile,
       sessionEnv({
@@ -170,12 +209,25 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         locked: { ...github.env, ...safeDirectoryEnv(safeDirectories) },
       }),
     );
-    return await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
+    exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
+  } catch (error) {
+    failure = error;
   } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    // The exec wrapper normally unlinked session.env before the agent started; this covers an exec that
+    // never started, and runs before the git sync so no path keeps plaintext keys on disk.
+    if (envFile) rmSync(envFile, { force: true });
     await sync?.finish();
-    github.stop();
-    finish();
+    github?.stop();
+    release?.();
   }
+  if (failure !== undefined) {
+    // The agent never started (a started agent reports through its exit code, not a rejection), so a
+    // lease taken for this launch is rolled back instead of leaked.
+    await rollbackFreshWorktree(paths, key, project.root, target);
+    throw failure;
+  }
+  return exitCode;
 }
 
 interface SessionSyncOptions {
