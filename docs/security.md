@@ -129,6 +129,9 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
   `aos` also unlinks it on failure paths before the final Git sync. The only variable set to a value on
   `docker run` is `HOME`: proxy variables are set empty, because the Docker CLI otherwise injects the proxies
   from its own config file (credentials included) into every container it creates and into `docker inspect`.
+  Login containers get no agent keys, but they do forward the agent's proxy variables from `secrets/env`
+  (HTTP_PROXY and friends in its section), so a login behind the same proxy as a session works; that proxy
+  value is then visible in the login container's configuration, like any intentionally configured proxy.
   So keys are not in the Mac's process list, `docker inspect`, Docker Desktop or a failed
   `docker run`'s error text, and a leftover container holds none. The container's main process is a watchdog
   on a heartbeat file `aos` touches every few seconds (mounted read-only): on a normal exit or a caught signal

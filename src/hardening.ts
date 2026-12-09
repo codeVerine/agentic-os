@@ -20,6 +20,23 @@ export interface SandboxTuning {
  */
 export const DEFAULT_PIDS_LIMIT = 4096;
 
+/** Docker's minimum accepted `--memory` value: smaller caps are rejected by the daemon. */
+export const MIN_MEMORY_BYTES = 6 * 1024 * 1024;
+
+const MEMORY_UNITS: Record<string, number> = { b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 };
+
+/**
+ * Converts a Docker memory size to bytes the way Docker's parser does (binary units, fractional
+ * bytes truncated), or undefined when the result could not be a cap Docker accepts: under the
+ * daemon minimum (a truncated zero would silently mean no cap at all) or beyond a safe integer.
+ */
+export function memoryBytes(memory: string): number | undefined {
+  const match = /^(\d+(?:\.\d+)?)([bkmg])?$/i.exec(memory.trim());
+  if (!match) return undefined;
+  const bytes = Math.floor(Number.parseFloat(match[1] ?? "") * MEMORY_UNITS[(match[2] ?? "b").toLowerCase()]!);
+  return Number.isSafeInteger(bytes) && bytes >= MIN_MEMORY_BYTES ? bytes : undefined;
+}
+
 export function sandboxTuning(env: NodeJS.ProcessEnv = process.env): SandboxTuning {
   const tuning: { network?: string | readonly string[]; cpus?: number; memory?: string; pidsLimit: number } = {
     pidsLimit: DEFAULT_PIDS_LIMIT,
@@ -41,8 +58,8 @@ export function sandboxTuning(env: NodeJS.ProcessEnv = process.env): SandboxTuni
   }
   const memory = env.AOS_MEMORY?.trim();
   if (memory) {
-    if (!/^\d+(?:\.\d+)?[bkmg]?$/i.test(memory) || Number.parseFloat(memory) <= 0) {
-      throw new AosError(`AOS_MEMORY must be a Docker memory size such as "8g" or "512m", got "${env.AOS_MEMORY}".`);
+    if (memoryBytes(memory) === undefined) {
+      throw new AosError(`AOS_MEMORY must be a Docker memory size of at least 6m such as "8g" or "512m", got "${env.AOS_MEMORY}".`);
     }
     tuning.memory = memory;
   }

@@ -21,7 +21,9 @@ export function hostIds(): HostIds {
 }
 
 export function dockerSync(args: readonly string[]): { ok: boolean; stdout: string; stderr: string } {
-  const result = spawnSync("docker", args, { encoding: "utf8" });
+  // Bounded so a stalled Docker client cannot block cleanup (or any caller) forever; a timeout
+  // arrives as result.error and reports as a normal failure.
+  const result = spawnSync("docker", args, { encoding: "utf8", timeout: 30_000 });
   if (result.error) return { ok: false, stdout: "", stderr: result.error.message };
   return { ok: result.status === 0, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 }

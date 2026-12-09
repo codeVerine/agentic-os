@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { Mount } from "./container.ts";
+import { PROXY_ENV_NAMES, type Mount } from "./container.ts";
 import { hostIds, IMAGE } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { withFileLock } from "./fsutil.ts";
@@ -335,6 +335,9 @@ export async function importSessionBranch(options: ImportOptions): Promise<Impor
     const bundle = await runDocker(
       [
         "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        // Same suppression as session containers: the Docker CLI must not inject its configured
+        // proxies (credentials included) into this container's configuration either.
+        ...PROXY_ENV_NAMES.flatMap((name) => ["--env", `${name}=`]),
         "--user", `${uid}:${gid}`, ...mounts, "-v", `${out}:/out`, "--entrypoint", "/usr/bin/git", IMAGE,
         "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
         "--git-dir", session.gitDir, "bundle", "create", "/out/session.bundle", `refs/heads/${branch}`, `^${hostTip}`,

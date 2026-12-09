@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
@@ -14,15 +14,18 @@ import {
   LIVENESS_FILE,
   MAX_ENV_LINE_BYTES,
   mountSpec,
+  newLaunchId,
   PROXY_ENV_NAMES,
   runArgs,
   SESSION_ENV_FILE,
+  SESSION_ENV_MOUNT,
   sessionEnv,
   type SessionContainer,
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers } from "../src/docker.ts";
+import { contextHash, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers } from "../src/docker.ts";
+import { loginAgent } from "../src/login.ts";
 import { AGENT_SPECS } from "../src/agents.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
@@ -40,6 +43,7 @@ writeFileSync(
   join(binDir, "docker"),
   `#!/bin/sh
 echo "$@" >> "${callLog}"
+[ -n "$FAKE_DOCKER_RECORD_ENV" ] && echo "env:$HTTP_PROXY|$ANTHROPIC_API_KEY" >> "${callLog}"
 case "$1" in
   exec) if [ -n "$FAKE_DOCKER_EXEC_SIGNAL" ]; then kill -s "$FAKE_DOCKER_EXEC_SIGNAL" $$; fi
     exit "\${FAKE_DOCKER_EXEC_STATUS:-0}" ;;
@@ -54,6 +58,7 @@ case "$1" in
       esac
     done
     exit $status ;;
+  image) printf '%s' "$FAKE_DOCKER_IMAGE_CONFIG" ;;
 esac
 `,
 );
@@ -74,6 +79,8 @@ beforeEach(() => {
   rmSync(callLog, { force: true });
   delete process.env.FAKE_DOCKER_PS;
   delete process.env.FAKE_DOCKER_PS_FAIL;
+  delete process.env.FAKE_DOCKER_RECORD_ENV;
+  delete process.env.FAKE_DOCKER_IMAGE_CONFIG;
   delete process.env.FAKE_DOCKER_RM_FAIL;
   delete process.env.FAKE_DOCKER_EXEC_STATUS;
   delete process.env.FAKE_DOCKER_EXEC_SIGNAL;
@@ -155,7 +162,8 @@ describe("runArgs", () => {
   test("starts a detached, self-removing, labelled container with every hardening flag", () => {
     const args = runArgs(session);
     assert.deepEqual(args.slice(0, 3), ["run", "-d", "--rm"]);
-    assert.deepEqual(args.slice(args.indexOf("aos-dev:local")), ["aos-dev:local", "sh", "-c", watchdogScript()]);
+    assert.deepEqual(args.slice(args.indexOf("aos-dev:local")), ["aos-dev:local", "-c", watchdogScript()]);
+    assert.deepEqual(valuesOf(args, "--entrypoint"), ["/bin/sh"]);
     assert.ok(args.includes("--init"));
     assert.deepEqual(valuesOf(args, "--name"), ["aos-claude-0123456789ab"]);
     assert.deepEqual(valuesOf(args, "--label"), ["aos.launch=0123456789ab"]);
@@ -171,9 +179,39 @@ describe("runArgs", () => {
     }
   });
 
-  test("the main process is a watchdog on the host heartbeat, not an idle sleep", () => {
-    assert.match(watchdogScript(), new RegExp(`f=${LIVENESS_FILE.replaceAll("/", "\\/")}; while \\[ -f "\\$f" \\]`));
-    assert.match(watchdogScript(), /stat -c %Y/);
+  test("the main process is a watchdog on the host heartbeat, selected as the entrypoint", () => {
+    const script = watchdogScript();
+    assert.match(script, new RegExp(`f=${LIVENESS_FILE.replaceAll("/", "\\/")}; last=; idle=0; while \\[ -f "\\$f" \\]`));
+    assert.match(script, /stat -c %Y/);
+    assert.deepEqual(valuesOf(runArgs(session), "--entrypoint"), ["/bin/sh"]);
+  });
+
+  test("watchdog survives heartbeat changes past the stale window and expires once they stop", async () => {
+    const dir = join(base, "watchdog");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "alive");
+    writeFileSync(file, "");
+    const child = spawn("sh", ["-c", watchdogScript(file, 3, 1)], { stdio: "ignore" });
+    const running = (): boolean => child.exitCode === null && child.signalCode === null;
+    const touch = (): void => {
+      const now = new Date();
+      utimesSync(file, now, now);
+    };
+    const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      // Changes every ~0.7s keep resetting the idle count well past the 3s stale window.
+      for (let i = 0; i < 5; i++) {
+        await wait(700);
+        touch();
+      }
+      await wait(700);
+      assert.equal(running(), true);
+      // No more changes: it must expire on its own within a few checks.
+      for (let i = 0; i < 30 && running(); i++) await wait(200);
+      assert.equal(running(), false);
+    } finally {
+      if (running()) child.kill();
+    }
   });
 
   test("suppresses docker CLI proxy injection with explicit empty values", () => {
@@ -235,12 +273,13 @@ describe("session environment", () => {
     for (const name of ["", "1A", "A B", "A=B", "A-B"]) assert.throws(() => envFileText({ [name]: "x" }), /not a valid environment variable name/);
   });
 
-  test("refuses a line over docker env-file scanner limit, by UTF-8 bytes", () => {
-    // `K=` is 2 bytes: exactly 64 KiB of line passes, one more byte does not, multibyte included.
-    assert.equal(envFileText({ K: "a".repeat(MAX_ENV_LINE_BYTES - 2) }).length, MAX_ENV_LINE_BYTES + 1);
-    assert.throws(() => envFileText({ K: "a".repeat(MAX_ENV_LINE_BYTES - 1) }), /value of K is too large.*64 KiB/);
-    assert.equal(envFileText({ K: "\u00e9".repeat((MAX_ENV_LINE_BYTES - 2) / 2) }).length, (MAX_ENV_LINE_BYTES - 2) / 2 + 3);
-    assert.throws(() => envFileText({ K: `${"\u00e9".repeat((MAX_ENV_LINE_BYTES - 2) / 2)}\u00e9` }), /value of K is too large/);
+  test("refuses a line over docker env-file scanner limit, by UTF-8 bytes including the newline", () => {
+    // Payload plus its newline must fit the 64 KiB scanner buffer: 65535 payload bytes pass,
+    // 65536 fail, multibyte characters counted by bytes.
+    assert.equal(envFileText({ K: "a".repeat(MAX_ENV_LINE_BYTES - 3) }).length, MAX_ENV_LINE_BYTES);
+    assert.throws(() => envFileText({ K: "a".repeat(MAX_ENV_LINE_BYTES - 2) }), /value of K is too large.*64 KiB/);
+    assert.equal(envFileText({ K: "\u00e9".repeat((MAX_ENV_LINE_BYTES - 4) / 2) }).length, (MAX_ENV_LINE_BYTES - 4) / 2 + 3);
+    assert.throws(() => envFileText({ K: "\u00e9".repeat((MAX_ENV_LINE_BYTES - 2) / 2) }), /value of K is too large/);
   });
 
   // Inert fixtures only: no real key names or values. These sources model a user who put HOME and
@@ -289,7 +328,7 @@ describe("agentExecArgv", () => {
     assert.deepEqual(agentExecArgv("/home/agent/projects/app", "(git fetch -q host >/dev/null 2>&1 || true) && ", "claude", ["--resume"]), [
       "sh",
       "-c",
-      `rm -f "$1" && shift && cd "$1" && shift && (git fetch -q host >/dev/null 2>&1 || true) && exec "$@"`,
+      `rm -f "$1" && touch "${SESSION_ENV_MOUNT}/.started" && shift && cd "$1" && shift && (git fetch -q host >/dev/null 2>&1 || true) && exec "$@"`,
       "aos",
       SESSION_ENV_FILE,
       "/home/agent/projects/app",
@@ -304,10 +343,13 @@ describe("agentExecArgv", () => {
     const envPath = join(dir, "session.env");
     writeFileSync(envPath, "KEY=secret\n");
     const marker = join(dir, "ran");
-    const argv = agentExecArgv(join(dir, "work"), "", "sh", ["-c", `test ! -e ${envPath} && touch ${marker}`]).map((a) => (a === SESSION_ENV_FILE ? envPath : a));
+    const argv = agentExecArgv(join(dir, "work"), "", "sh", ["-c", `test ! -e ${envPath} && touch ${marker}`]).map((a) =>
+      a === SESSION_ENV_FILE ? envPath : a.replaceAll(SESSION_ENV_MOUNT, dir),
+    );
     const result = spawnSync("sh", argv.slice(1), { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(existsSync(envPath), false);
+    assert.equal(existsSync(join(dir, ".started")), true);
     assert.equal(existsSync(marker), true);
   });
 });
@@ -407,85 +449,133 @@ describe("cleanupOnExit", () => {
 
 describe("real Docker exec process", () => {
   // The hermetic tests above assert flag strings; this one (where Docker is available) checks the process
-  // that actually runs commands: host UID/GID, NoNewPrivs, empty CapBnd, and no proxy credentials from
-  // the Docker CLI config in the container's inspectable configuration. Skips when Docker cannot run.
+  // that actually runs commands: host UID/GID, NoNewPrivs, empty CapBnd, no proxy credentials from the
+  // Docker CLI config in the container's inspectable configuration, and automatic removal once the
+  // heartbeat stops. It runs against a small pulled image and, when built here, the production
+  // aos-dev:local image with its real entrypoint. Skips when Docker cannot run.
+  async function runSmoke(image: string): Promise<void> {
+    const dir = join(base, `docker-smoke-${newLaunchId()}`);
+    mkdirSync(join(dir, "liveness"), { recursive: true });
+    mkdirSync(join(dir, "work"), { recursive: true });
+    mkdirSync(join(dir, "config"), { recursive: true });
+    writeFileSync(join(dir, "config", "config.json"), JSON.stringify({ proxies: { default: { httpProxy: "http://user:s3cr3t@proxy.invalid:8080", httpsProxy: "http://user:s3cr3t@proxy.invalid:8080" } } }));
+    const savedConfig = process.env.DOCKER_CONFIG;
+    const savedHost = process.env.DOCKER_HOST;
+    process.env.DOCKER_CONFIG = join(dir, "config");
+    if (!savedHost) {
+      const socket = ["/var/run/docker.sock", join(homedir(), ".docker", "run", "docker.sock")].find((p) => existsSync(p));
+      if (socket) process.env.DOCKER_HOST = `unix://${socket}`;
+    }
+    const ids = hostIds();
+    const name = `aos-smoke-${newLaunchId()}`;
+    const container: SessionContainer = {
+      launchId: newLaunchId(),
+      name,
+      image,
+      ids,
+      workdir: "/work",
+      mounts: [
+        { hostPath: join(dir, "work"), sandboxPath: "/work" },
+        { hostPath: join(dir, "liveness"), sandboxPath: "/mnt/aos-liveness", readonly: true },
+      ],
+      tuning: { pidsLimit: 4096 },
+    };
+    let createdId: string | undefined;
+    try {
+      const heartbeatFile = join(dir, "liveness", "alive");
+      writeFileSync(heartbeatFile, "");
+      const run = spawnSync(realDocker as string, runArgs(container), { encoding: "utf8", timeout: 60_000 });
+      assert.equal(run.status, 0, `docker run failed: ${run.stderr}`);
+      createdId = run.stdout.trim();
+      assert.ok(createdId, "docker run returned no container id");
+      const envFile = join(dir, "session.env");
+      writeEnvFile(envFile, {});
+      const exec = spawnSync(
+        realDocker as string,
+        execArgs(name, envFile, ["sh", "-c", 'echo uid=$(id -u) gid=$(id -g); grep -E "^(NoNewPrivs|CapBnd):" /proc/self/status'], false),
+        { encoding: "utf8", timeout: 60_000 },
+      );
+      assert.equal(exec.status, 0, `docker exec failed: ${exec.stderr}`);
+      assert.match(exec.stdout, new RegExp(`uid=${ids.uid} gid=${ids.gid}`));
+      assert.match(exec.stdout, /NoNewPrivs:\s+1/);
+      assert.match(exec.stdout, /CapBnd:\s+0000000000000000/);
+      const inspect = spawnSync(realDocker as string, ["inspect", name, "--format", "{{json .Config.Env}}"], { encoding: "utf8" });
+      assert.equal(inspect.status, 0, inspect.stderr);
+      const env = JSON.parse(inspect.stdout) as string[];
+      assert.equal(env.some((v) => v.includes("s3cr3t") || v.includes("proxy.invalid")), false, env.join(" "));
+      assert.ok(env.includes("HTTP_PROXY="), env.join(" "));
+      // The heartbeat file is never touched again: the watchdog must stop the container and --rm remove it.
+      let removed = false;
+      for (let i = 0; i < 25 && !removed; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        const ps = spawnSync(realDocker as string, ["ps", "-q", "--filter", `id=${createdId}`], { encoding: "utf8" });
+        removed = ps.stdout.trim() === "";
+      }
+      assert.ok(removed, `container ${createdId} was not removed after heartbeat expiry`);
+    } finally {
+      if (createdId) spawnSync(realDocker as string, ["rm", "-f", createdId], { encoding: "utf8" });
+      if (savedConfig === undefined) delete process.env.DOCKER_CONFIG;
+      else process.env.DOCKER_CONFIG = savedConfig;
+      if (savedHost === undefined) delete process.env.DOCKER_HOST;
+      else process.env.DOCKER_HOST = savedHost;
+    }
+  }
+
   test(
-    "exec runs hardened, and CLI proxy credentials never reach container config",
-    { timeout: 300_000 },
-    (t) => {
+    "exec runs hardened on a pulled image, with no CLI proxy credentials",
+    { timeout: 600_000 },
+    async (t) => {
       if (!realDocker) {
         t.skip("docker CLI not found");
         return;
       }
-      const version = spawnSync(realDocker, ["version", "--format", "{{.Server.Version}}"], { encoding: "utf8" });
-      if (version.status !== 0) {
+      if (spawnSync(realDocker, ["version", "--format", "{{.Server.Version}}"], { encoding: "utf8" }).status !== 0) {
         t.skip("docker daemon not reachable");
         return;
       }
-      const pull = spawnSync(realDocker, ["pull", "-q", "alpine:latest"], { encoding: "utf8", timeout: 180_000 });
-      if (pull.status !== 0) {
+      if (spawnSync(realDocker, ["pull", "-q", "alpine:latest"], { encoding: "utf8", timeout: 180_000 }).status !== 0) {
         t.skip("could not pull the smoke-test image");
         return;
       }
-      const dir = join(base, "docker-smoke");
-      mkdirSync(join(dir, "liveness"), { recursive: true });
-      mkdirSync(join(dir, "work"), { recursive: true });
-      mkdirSync(join(dir, "config"), { recursive: true });
-      writeFileSync(join(dir, "liveness", "alive"), "");
-      writeFileSync(
-        join(dir, "config", "config.json"),
-        JSON.stringify({ proxies: { default: { httpProxy: "http://user:s3cr3t@proxy.invalid:8080", httpsProxy: "http://user:s3cr3t@proxy.invalid:8080" } } }),
-      );
-      const savedConfig = process.env.DOCKER_CONFIG;
-      const savedHost = process.env.DOCKER_HOST;
-      process.env.DOCKER_CONFIG = join(dir, "config");
-      if (!savedHost) {
-        const socket = ["/var/run/docker.sock", join(homedir(), ".docker", "run", "docker.sock")].find((p) => existsSync(p));
-        if (socket) process.env.DOCKER_HOST = `unix://${socket}`;
-      }
-      const ids = hostIds();
-      const name = `aos-smoke-${ids.uid}`;
-      const container: SessionContainer = {
-        launchId: "smoke0000000",
-        name,
-        image: "alpine:latest",
-        ids,
-        workdir: "/work",
-        mounts: [
-          { hostPath: join(dir, "work"), sandboxPath: "/work" },
-          { hostPath: join(dir, "liveness"), sandboxPath: "/mnt/aos-liveness", readonly: true },
-        ],
-        tuning: { pidsLimit: 4096 },
-      };
-      try {
-        spawnSync(realDocker, ["rm", "-f", name], { encoding: "utf8" });
-        const run = spawnSync(realDocker, runArgs(container), { encoding: "utf8", timeout: 60_000 });
-        assert.equal(run.status, 0, `docker run failed: ${run.stderr}`);
-        const envFile = join(dir, "session.env");
-        writeEnvFile(envFile, {});
-        const exec = spawnSync(
-          realDocker,
-          execArgs(name, envFile, ["sh", "-c", 'echo uid=$(id -u) gid=$(id -g); grep -E "^(NoNewPrivs|CapBnd):" /proc/self/status'], false),
-          { encoding: "utf8", timeout: 60_000 },
-        );
-        assert.equal(exec.status, 0, `docker exec failed: ${exec.stderr}`);
-        assert.match(exec.stdout, new RegExp(`uid=${ids.uid} gid=${ids.gid}`));
-        assert.match(exec.stdout, /NoNewPrivs:\s+1/);
-        assert.match(exec.stdout, /CapBnd:\s+0000000000000000/);
-        const inspect = spawnSync(realDocker, ["inspect", name, "--format", "{{json .Config.Env}}"], { encoding: "utf8" });
-        assert.equal(inspect.status, 0, inspect.stderr);
-        const env = JSON.parse(inspect.stdout) as string[];
-        assert.equal(env.some((v) => v.includes("s3cr3t") || v.includes("proxy.invalid")), false, env.join(" "));
-        assert.ok(env.includes("HTTP_PROXY="), env.join(" "));
-      } finally {
-        spawnSync(realDocker, ["rm", "-f", name], { encoding: "utf8" });
-        if (savedConfig === undefined) delete process.env.DOCKER_CONFIG;
-        else process.env.DOCKER_CONFIG = savedConfig;
-        if (savedHost === undefined) delete process.env.DOCKER_HOST;
-        else process.env.DOCKER_HOST = savedHost;
-      }
+      await runSmoke("alpine:latest");
     },
   );
+
+  test(
+    "exec runs hardened on the production image layout",
+    { timeout: 600_000 },
+    async (t) => {
+      if (!realDocker) {
+        t.skip("docker CLI not found");
+        return;
+      }
+      if (spawnSync(realDocker, ["image", "inspect", "aos-dev:local"], { encoding: "utf8" }).status !== 0) {
+        t.skip("aos-dev:local is not built on this host");
+        return;
+      }
+      await runSmoke("aos-dev:local");
+    },
+  );
+});
+
+describe("login proxy forwarding", () => {
+  test("login gets only the agent's proxy variables from secrets/env, never its keys", () => {
+    const paths = aosPaths(join(base, "login-root"));
+    mkdirSync(paths.secrets, { recursive: true });
+    writeFileSync(paths.secretsEnv, "[claude]\nHTTP_PROXY=http://proxy.example:8080\nANTHROPIC_API_KEY=login-secret-should-not-pass\n", { mode: 0o600 });
+    process.env.FAKE_DOCKER_RECORD_ENV = "1";
+    process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
+      User: `${hostIds().uid}:${hostIds().gid}`,
+      Labels: { "aos.context-hash": contextHash() },
+    });
+    const spec = AGENT_SPECS.find((s) => s.name === "claude");
+    assert.ok(spec);
+    loginAgent(spec, [], paths, {});
+    const log = readFileSync(callLog, "utf8");
+    assert.match(log, /env:http:\/\/proxy\.example:8080\|/);
+    assert.equal(log.includes("login-secret-should-not-pass"), false);
+    assert.match(log, /--env HTTP_PROXY(\s|$)/);
+  });
 });
 
 describe("launch tuning validation", () => {

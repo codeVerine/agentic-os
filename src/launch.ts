@@ -1,5 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentSpec } from "./agents.ts";
 import {
   agentExecArgv,
@@ -48,6 +50,11 @@ import { containerWorkdir, resolveWorktreeTarget, rollbackFreshWorktree } from "
 const SANDBOX_PROJECTS_DIR = `${SANDBOX_HOME}/projects`;
 /** Container path of the launch's GitHub token spool directory. */
 const CONTAINER_SPOOL_DIR = "/mnt/aos-github";
+/** The heartbeat writer module, as .ts under src/ and as .js in the built dist/. */
+const HEARTBEAT_MODULE =
+  [new URL("./heartbeat.ts", import.meta.url), new URL("./heartbeat.js", import.meta.url)]
+    .map((url) => fileURLToPath(url))
+    .find((path) => existsSync(path)) ?? fileURLToPath(new URL("./heartbeat.js", import.meta.url));
 
 export interface LaunchOptions {
   readonly paths: AosPaths;
@@ -91,11 +98,16 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   }
 
   const key = projectKey(project.root);
+  const launchId = newLaunchId();
+  const containerName = `aos-${spec.name}-${launchId}`;
   let github: ReturnType<typeof prepareGithubAccess> | undefined;
   let sync: ReturnType<typeof startSessionSync> | undefined;
   let release: (() => void) | undefined;
   let envFile: string | undefined;
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let runDir: string | undefined;
+  let spoolDir: string | undefined;
+  let heartbeatChild: ChildProcess | undefined;
+  let heartbeatFailures = 0;
   let exitCode = 0;
   let failure: unknown;
   try {
@@ -124,34 +136,64 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
 
     mkdirSync(paths.run, { recursive: true });
     // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.
-    const runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
-    const spoolDir = mkdtempSync(join(paths.run, "github-"));
-    // The container's watchdog stops it when this heartbeat goes stale, tying its lifetime to this process.
+    runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
+    // Registered as soon as the first run directory exists, so a failure creating anything later
+    // still cleans up. Steps are independent and env-file removal comes before any Docker call.
+    release = cleanupOnExit(() => {
+      if (envFile) {
+        try {
+          rmSync(envFile, { force: true });
+        } catch {
+          // The run-directory removal below still retries it.
+        }
+      }
+      try {
+        const problem = removeLaunchContainers(launchId);
+        if (problem) console.error(`aos: ${problem}`);
+      } catch (error) {
+        console.error(`aos: could not remove the container for launch ${launchId}: ${(error as Error).message}`);
+      }
+      if (runDir) {
+        try {
+          rmSync(runDir, { recursive: true, force: true });
+        } catch {
+          // Nothing else can be done during exit; the directory is inside the private run root.
+        }
+      }
+      if (spoolDir) {
+        try {
+          rmSync(spoolDir, { recursive: true, force: true });
+        } catch {
+          // As above.
+        }
+      }
+    });
+    spoolDir = mkdtempSync(join(paths.run, "github-"));
+    // The container's watchdog stops it when this heartbeat stops changing, tying its lifetime to
+    // this process. A child process writes it, so synchronous Docker calls in this process (which
+    // block the event loop) cannot stall it; the child exits when this process dies.
     const livenessDir = join(runDir, "liveness");
     mkdirSync(livenessDir);
     const heartbeatFile = join(livenessDir, "alive");
     writeFileSync(heartbeatFile, "");
-    heartbeat = setInterval(() => {
-      try {
-        utimesSync(heartbeatFile, new Date(), new Date());
-      } catch {
-        // The container is already gone; the watchdog will stop it.
+    heartbeatChild = spawn(process.execPath, [HEARTBEAT_MODULE, heartbeatFile, String(process.pid)], { stdio: ["ignore", "pipe", "pipe"] });
+    heartbeatChild.stdout?.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split("\n")) {
+        if (!line.startsWith("heartbeat touch failed")) continue;
+        heartbeatFailures++;
+        if (heartbeatFailures === 3) console.error(`aos: ${line}; the container will stop if heartbeat updates do not recover`);
       }
-    }, 5_000);
-    heartbeat.unref();
+    });
+    heartbeatChild.on("error", (error) => {
+      heartbeatFailures++;
+      if (heartbeatFailures === 3) console.error(`aos: heartbeat writer failed (${error.message}); the container will stop if heartbeat updates do not recover`);
+    });
     const sessionEnvDir = join(runDir, "session-env");
     mkdirSync(sessionEnvDir);
     envFile = join(sessionEnvDir, "session.env");
-    const launchId = newLaunchId();
-    const containerName = `aos-${spec.name}-${launchId}`;
-    release = cleanupOnExit(() => {
-      const problem = removeLaunchContainers(launchId);
-      if (problem) console.error(`aos: ${problem}`);
-      rmSync(runDir, { recursive: true, force: true });
-      rmSync(spoolDir, { recursive: true, force: true });
-    });
+    const runDirPath = runDir;
     const launchScopedMounts = spec.launchScopedDirs.map((sandboxPath) => {
-      const hostPath = join(runDir, basename(sandboxPath));
+      const hostPath = join(runDirPath, basename(sandboxPath));
       mkdirSync(hostPath);
       return { hostPath, sandboxPath };
     });
@@ -210,20 +252,51 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       }),
     );
     exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
+    if (!existsSync(join(sessionEnvDir, ".started"))) {
+      // Docker exec exited without the wrapper ever starting the agent (for example the container
+      // had already stopped): a pre-start failure, not the agent's own exit status.
+      throw new AosError(`The agent did not start in its container: docker exec exited ${exitCode} before starting ${spec.command}.`);
+    }
   } catch (error) {
     failure = error;
   } finally {
-    if (heartbeat) clearInterval(heartbeat);
+    try {
+      heartbeatChild?.kill();
+    } catch {
+      // The child also exits on its own once this process is gone.
+    }
     // The exec wrapper normally unlinked session.env before the agent started; this covers an exec that
-    // never started, and runs before the git sync so no path keeps plaintext keys on disk.
-    if (envFile) rmSync(envFile, { force: true });
-    await sync?.finish();
-    github?.stop();
-    release?.();
+    // never started, and runs before the git sync so no path keeps plaintext keys on disk. Each step is
+    // guarded so one failure cannot skip the rest.
+    if (envFile) {
+      try {
+        rmSync(envFile, { force: true });
+      } catch (error) {
+        console.error(`aos: could not remove the session env file: ${(error as Error).message}`);
+      }
+    }
+    try {
+      await sync?.finish();
+    } catch (error) {
+      console.error(`aos: could not finish the git sync: ${(error as Error).message}`);
+    }
+    try {
+      github?.stop();
+    } catch {
+      // The token refresher is best-effort at shutdown.
+    }
+    try {
+      release?.();
+    } catch {
+      // Cleanup steps are already individually guarded.
+    }
   }
   if (failure !== undefined) {
-    // The agent never started (a started agent reports through its exit code, not a rejection), so a
-    // lease taken for this launch is rolled back instead of leaked.
+    // Verified pre-start failure (setup threw, docker exec never spawned, or it exited without the
+    // started marker), so a lease taken for this launch is rolled back instead of leaked. A caught
+    // signal during setup exits through the synchronous cleanup handler instead and cannot await
+    // this rollback; its lease record keeps a dead activePid, so existing worktree commands can
+    // prune it.
     await rollbackFreshWorktree(paths, key, project.root, target);
     throw failure;
   }

@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
-import { hardeningArgs, newLaunchId } from "./container.ts";
+import { hardeningArgs, newLaunchId, PROXY_ENV_NAMES } from "./container.ts";
 import { assertImageMatchesHost, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { sandboxTuning } from "./hardening.ts";
 import { terminalEnv } from "./hostenv.ts";
 import { type AosPaths, assertInitialised } from "./paths.ts";
-import { ensureAgentStateDirs, missingLoginFiles } from "./secrets.ts";
+import { ensureAgentStateDirs, missingLoginFiles, readSecretsEnv, selectAgentEnv } from "./secrets.ts";
 
 /**
  * Runs the agent's own login flow in a throwaway aos-dev container whose only
@@ -20,7 +20,12 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
   assertImageMatchesHost(ids);
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
 
-  const containerEnv = { ...terminalEnv(hostEnv), ...spec.configEnv };
+  // Only the agent's configured proxy variables join the login environment (never its API keys):
+  // hardeningArgs blanks the Docker CLI's own proxies, so a login that needs the user's proxy uses
+  // the one from secrets/env, exactly as a session would.
+  const selected = selectAgentEnv(spec, readSecretsEnv(paths.secretsEnv));
+  const proxyEnv = Object.fromEntries(Object.entries(selected).filter(([name]) => (PROXY_ENV_NAMES as readonly string[]).includes(name)));
+  const containerEnv = { ...terminalEnv(hostEnv), ...spec.configEnv, ...proxyEnv };
   const launchId = newLaunchId();
   const args = [
     "run",

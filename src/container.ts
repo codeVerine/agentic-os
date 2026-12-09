@@ -67,18 +67,23 @@ export const LIVENESS_FILE = `${LIVENESS_DIR}/alive`;
 export const LIVENESS_STALE_SECONDS = 30;
 
 /**
- * The container's main process: exits when the host's heartbeat file goes stale, so `--rm` removes
- * the container. Ties the container's lifetime to the host `aos` process: if aos is killed, the
- * heartbeat stops and the container stops instead of idling forever. The heartbeat is on a read-only
- * mount and only aos touches it, so nothing in the container can keep it fresh.
+ * The container's main process: exits after more than `staleSeconds` of checks since the heartbeat
+ * file's mtime last changed, so `--rm` removes the container. Ties the container's lifetime to the
+ * host `aos` process: if aos is killed, the heartbeat stops changing and the container stops
+ * instead of idling forever. Only equality of mtime readings inside the container is compared, so
+ * host/VM wall-clock skew or clock steps cannot expire a fresh heartbeat or prolong a stale one,
+ * and the threshold absorbs pauses where neither side ran. The heartbeat is on a read-only mount
+ * and only aos touches it, so nothing in the container can keep it fresh.
  */
-export function watchdogScript(): string {
-  return `f=${LIVENESS_FILE}; while [ -f "$f" ]; do m=$(stat -c %Y "$f" 2>/dev/null) || break; [ $(( $(date +%s) - m )) -le ${LIVENESS_STALE_SECONDS} ] || break; sleep 5; done`;
+export function watchdogScript(file: string = LIVENESS_FILE, staleSeconds: number = LIVENESS_STALE_SECONDS, intervalSeconds: number = 5): string {
+  return `f=${file}; last=; idle=0; while [ -f "$f" ]; do m=$(stat -c %Y "$f" 2>/dev/null) || break; if [ "$m" != "$last" ]; then last=$m; idle=0; fi; [ $idle -le ${staleSeconds} ] || break; sleep ${intervalSeconds}; idle=$((idle + ${intervalSeconds})); done`;
 }
 
 /** Container path of the directory holding only the session env file, mounted read-write so the exec wrapper can unlink it. */
 export const SESSION_ENV_MOUNT = "/mnt/aos-session-env";
 export const SESSION_ENV_FILE = `${SESSION_ENV_MOUNT}/session.env`;
+/** Container path of the marker the exec wrapper touches once the agent is about to start. */
+export const SESSION_ENV_STARTED_FILE = `${SESSION_ENV_MOUNT}/.started`;
 
 /**
  * `docker run` flags for an agent session. The container's main process is the liveness watchdog (see
@@ -97,6 +102,10 @@ export function runArgs(container: SessionContainer): string[] {
     container.name,
     "--label",
     `${LAUNCH_LABEL}=${container.launchId}`,
+    // The image's own entrypoint is an idle sleep for plain runs; select the shell explicitly so the
+    // watchdog arguments after the image name replace it instead of appending to it.
+    "--entrypoint",
+    "/bin/sh",
     ...hardeningArgs(tuning.pidsLimit),
     ...(tuning.cpus === undefined ? [] : ["--cpus", String(tuning.cpus)]),
     ...(tuning.memory === undefined ? [] : ["--memory", tuning.memory, "--memory-swap", tuning.memory]),
@@ -109,7 +118,6 @@ export function runArgs(container: SessionContainer): string[] {
     container.workdir,
     ...container.mounts.flatMap((mount) => ["--mount", mountSpec(mount)]),
     container.image,
-    "sh",
     "-c",
     watchdogScript(),
   ];
@@ -134,11 +142,22 @@ export function execArgs(name: string, envFile: string, argv: readonly string[],
 
 /**
  * The agent's `docker exec` argv: a wrapper that unlinks the session env file (already loaded into this
- * process's environment by Docker) and only then starts the agent, so the plaintext keys exist on disk
- * for seconds, not the whole session. `launchPrefix` is the optional `fetch && setup &&` chain.
+ * process's environment by Docker), touches the `.started` marker beside it, and only then starts the
+ * agent, so the plaintext keys exist on disk for seconds, not the whole session. The marker lets the
+ * host tell a started agent's nonzero exit apart from a Docker exec that was rejected before the
+ * agent ever ran. `launchPrefix` is the optional `fetch && setup &&` chain.
  */
 export function agentExecArgv(workdir: string, launchPrefix: string, command: string, args: readonly string[]): string[] {
-  return ["sh", "-c", `rm -f "$1" && shift && cd "$1" && shift && ${launchPrefix}exec "$@"`, "aos", SESSION_ENV_FILE, workdir, command, ...args];
+  return [
+    "sh",
+    "-c",
+    `rm -f "$1" && touch "${SESSION_ENV_STARTED_FILE}" && shift && cd "$1" && shift && ${launchPrefix}exec "$@"`,
+    "aos",
+    SESSION_ENV_FILE,
+    workdir,
+    command,
+    ...args,
+  ];
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -157,7 +176,9 @@ export function envFileText(env: Readonly<Record<string, string>>): string {
     .map(([name, value]) => {
       if (!ENV_NAME.test(name)) throw new AosError(`"${name}" is not a valid environment variable name.`);
       if (/[\r\n\0]/.test(value)) throw new AosError(`The value of ${name} contains a line break, which aos cannot pass into the container.`);
-      if (Buffer.byteLength(`${name}=${value}`, "utf8") > MAX_ENV_LINE_BYTES) {
+      // The newline must fit the scanner buffer too: a payload of exactly the limit leaves the
+      // newline nowhere to go, and Docker rejects the token.
+      if (Buffer.byteLength(`${name}=${value}`, "utf8") + 1 > MAX_ENV_LINE_BYTES) {
         throw new AosError(`The value of ${name} is too large for docker exec --env-file (one line over 64 KiB). Shorten it or split it across variables.`);
       }
       return `${name}=${value}\n`;

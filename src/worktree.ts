@@ -219,22 +219,43 @@ async function ensureSessionGitDir(paths: AosPaths, key: string, record: Worktre
 }
 
 /**
- * Undoes a lease this launch created when later setup failed before the agent started: drops its
- * registry record, removes its private git directory, returns the lease and deletes its branch.
- * A target without `freshLease` (a claimed or existing worktree) is left untouched, so a failed
- * resume never returns a lease that predates the launch. Failures are reported, never thrown, so
- * they cannot mask the setup error that triggered the rollback.
+ * Undoes a lease this launch created when later setup failed before the agent started, mirroring
+ * normal worktree removal under the registry lock: verify the recorded lease is still the fresh
+ * one, return it first, and only then remove the private git directory, delete the branch, and
+ * drop the record. A failed return therefore retains the record (and gitdir) for a later
+ * `aos worktree rm` instead of orphaning the pool slot. A target without `freshLease` (a claimed
+ * or existing worktree) is left untouched, so a failed resume never returns a lease that predates
+ * the launch. Failures are reported, never thrown, so they cannot mask the setup error that
+ * triggered the rollback.
  */
 export async function rollbackFreshWorktree(paths: AosPaths, key: string, mainRoot: string, target: WorktreeTarget): Promise<void> {
   const fresh = target.freshLease;
   if (!fresh || !target.branch || !target.session) return;
+  const { session, branch } = target;
   try {
-    await withRegistryLock(paths, key, (records) => ({ records: records.filter((r) => r.id !== fresh.id), value: undefined }));
+    await withRegistryLock(paths, key, (records) => {
+      const record = records.find((r) => r.id === fresh.id);
+      if (!record) return { records, value: undefined };
+      if (record.leaseId !== fresh.leaseId || record.worktreePath !== target.hostRoot) {
+        console.error(`aos: cleanup after a failed launch: registry record ${fresh.id} no longer matches the fresh lease; leaving it alone`);
+        return { records, value: undefined };
+      }
+      returnWorktree(record.worktreePath, fresh.leaseId, fresh.poolRoot);
+      try {
+        removeSessionGitDir(session);
+      } catch (error) {
+        console.error(`aos: cleanup after a failed launch: ${(error as Error).message}`);
+      }
+      try {
+        deleteBranch(mainRoot, branch, true);
+      } catch (error) {
+        console.error(`aos: cleanup after a failed launch: ${(error as Error).message}`);
+      }
+      return { records: records.filter((r) => r.id !== fresh.id), value: undefined };
+    });
   } catch (error) {
     console.error(`aos: cleanup after a failed launch: ${(error as Error).message}`);
   }
-  removeSessionGitDir(target.session);
-  releaseUnregisteredLease(mainRoot, { path: target.hostRoot, leaseId: fresh.leaseId }, fresh.poolRoot, target.branch);
 }
 
 /** Undoes a lease whose setup failed before it was registered, so the pool never leaks it. */

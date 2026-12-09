@@ -446,6 +446,23 @@ describe("resolveWorktreeTarget", () => {
     assert.ok(treehouseCalls().slice(callsBefore).some((call) => call.includes(`return ${slot}`)));
   });
 
+  test("rollbackFreshWorktree retains record, git directory and branch when the lease return is refused", async () => {
+    const r = repo("rollback-refused");
+    const slot = join(base, "rollback-fail-return-slot");
+    execFileSync("git", ["-C", r.main, "worktree", "add", "--quiet", "--detach", slot]);
+    process.env.AOS_FAKE_LEASE_PATH = slot;
+    const target = await resolveWorktreeTarget("claude", [], locateProject(r.main), r.paths, join(base, "rollback-refused-agent"));
+    assert.ok(target.freshLease);
+    assert.ok(target.session);
+    assert.ok(target.branch);
+
+    await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(target.session.gitDir), true);
+    assert.notEqual(execFileSync("git", ["-C", r.main, "branch", "--list", target.branch], { encoding: "utf8" }).trim(), "");
+  });
+
   test("rollbackFreshWorktree leaves a claimed (non-fresh) lease untouched", async () => {
     const { r, target, session } = await leaseSession("rollback-claimed");
     const callsBefore = treehouseCalls().length;
