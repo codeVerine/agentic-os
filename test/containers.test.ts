@@ -165,7 +165,7 @@ describe("runArgs", () => {
     assert.deepEqual(valuesOf(args, "--pids-limit"), ["4096"]);
     assert.deepEqual(valuesOf(args, "--user"), ["501:20"]);
     assert.deepEqual(valuesOf(args, "--workdir"), ["/home/agent/projects/app-1a2b3c4d"]);
-    assert.deepEqual(valuesOf(args, "--env"), ["HOME=/home/agent", ...PROXY_ENV_NAMES.map((name) => `${name}=`)]);
+    assert.deepEqual(valuesOf(args, "--env"), [...PROXY_ENV_NAMES.map((name) => `${name}=`), "HOME=/home/agent"]);
     for (const flag of ["--privileged", "--cpus", "--memory", "--memory-swap", "--network", "-v", "--volume", "-e", "--env-file"]) {
       assert.equal(args.includes(flag), false, flag);
     }
