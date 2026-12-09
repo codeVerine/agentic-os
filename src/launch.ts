@@ -1,10 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
-import { interactive } from "@ai-hero/sandcastle";
-import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
-import { type AgentSpec, interactiveProvider } from "./agents.ts";
+import type { AgentSpec } from "./agents.ts";
+import { attach, execArgs, type Mount, newLaunchId, sessionEnv, setGitIdentity, startContainer, writeEnvFile } from "./container.ts";
 import { applyDefaults } from "./defaults.ts";
-import { assertImageMatchesHost, hostIds, IMAGE, launchMarkerPath, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
+import { assertImageMatchesHost, hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { gitOrEmpty, safeDirectoryEnv } from "./git.ts";
@@ -15,18 +14,14 @@ import { terminalEnv } from "./hostenv.ts";
 import {
   type AosPaths,
   assertInitialised,
-  assertProjectEnvNotLinked,
   gitCommonDir,
   locateProject,
   type ProjectLocation,
   sharedGitDirMount,
 } from "./paths.ts";
 import { projectKey } from "./registry.ts";
-import { redactSandboxEnv, type SandboxProviderWithCreate } from "./sandboxenv.ts";
 import { ensureAgentStateDirs, readSecretsEnv, selectAgentEnv } from "./secrets.ts";
-import { LOAD_SECRETS_FILE, writeSecretsFile } from "./secretsfile.ts";
 import {
-  createAnchorRepo,
   describeImport,
   HOST_REMOTE_NAME,
   readSessionHeadBranch,
@@ -39,7 +34,8 @@ import {
 import { containerWorkdir, resolveWorktreeTarget } from "./worktree.ts";
 
 const SANDBOX_PROJECTS_DIR = `${SANDBOX_HOME}/projects`;
-const SECRETS_FILE_NAME = "agent-secrets.sh";
+/** Container path of the launch's GitHub token spool directory. */
+const CONTAINER_SPOOL_DIR = "/mnt/aos-github";
 
 export interface LaunchOptions {
   readonly paths: AosPaths;
@@ -80,11 +76,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     );
   }
 
-  assertProjectEnvNotLinked(target.hostRoot);
-
-  // Sandcastle bind-mounts every project at the same /home/agent/workspace.
-  // Agents key transcripts, trust and memory by working directory, so the agent
-  // runs from a second, per-project mount of the same host directory instead.
+  // Agents key transcripts, trust and memory by working directory, so every project gets its own container path.
   const sandboxProjectRoot = `${SANDBOX_PROJECTS_DIR}/${target.sandboxName}`;
   await spec.trustProject?.(agentDir, sandboxProjectRoot);
   const workdir = containerWorkdir(sandboxProjectRoot, target.hostRoot, target.subdir);
@@ -106,18 +98,18 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   // The session's git directory has a `host` remote for the repository's own branches; fetching it gives the
   // agent the Mac's local and unpushed branches as host/<branch> before it starts.
   const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
+  const argv = ["sh", "-c", `cd "$1" && shift && ${fetchHost}${setup}exec "$@"`, "aos", workdir, spec.command, ...agentArgs];
 
   mkdirSync(paths.run, { recursive: true });
+  // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.
   const runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
-  const markerPath = launchMarkerPath(runDir);
   const spoolDir = mkdtempSync(join(paths.run, "github-"));
-  const anchorDir = session ? mkdtempSync(join(paths.run, "anchor-")) : undefined;
-  const containerSpoolDir = `${markerPath}/github`;
+  const launchId = newLaunchId();
+  const containerName = `aos-${spec.name}-${launchId}`;
   const finish = cleanupOnExit(() => {
-    removeLaunchContainers(markerPath);
+    removeLaunchContainers(launchId);
     rmSync(runDir, { recursive: true, force: true });
     rmSync(spoolDir, { recursive: true, force: true });
-    if (anchorDir) rmSync(anchorDir, { recursive: true, force: true });
   });
   const launchScopedMounts = spec.launchScopedDirs.map((sandboxPath) => {
     const hostPath = join(runDir, basename(sandboxPath));
@@ -130,78 +122,55 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     repoRoot: target.hostRoot,
     pinFile: join(paths.githubRepos, `${key}.json`),
     spoolDir,
-    containerSpoolDir,
+    containerSpoolDir: CONTAINER_SPOOL_DIR,
     tokensDir: paths.githubTokens,
     notify: (message) => console.error(`aos: ${message}`),
   });
 
-  const lockedEnv = { ...github.env, ...safeDirectoryEnv(safeDirectories) };
-  const containerEnv = { ...terminalEnv(options.hostEnv), ...spec.configEnv, ...spec.launchEnv, ...lockedEnv };
-  // Keys still override the terminal and agent config, as they did as `docker run -e` pairs, but not what aos
-  // sets for git and GitHub, nor the HOME Sandcastle sets.
-  const agentSecrets = Object.fromEntries(
-    Object.entries(selectAgentEnv(spec, secrets)).filter(([name]) => name !== "HOME" && !(name in lockedEnv)),
-  );
-  writeSecretsFile(join(runDir, SECRETS_FILE_NAME), agentSecrets);
-  // setpriv sets no_new_privs for the agent and everything it starts, so no setuid binary can raise privileges.
-  const argv = [
-    "setpriv",
-    "--no-new-privs",
-    "--",
-    "sh",
-    "-c",
-    `${LOAD_SECRETS_FILE}cd "$1" && shift && ${fetchHost}${setup}exec "$@"`,
-    "aos",
-    `${markerPath}/${SECRETS_FILE_NAME}`,
-    workdir,
-    spec.command,
-    ...agentArgs,
-  ];
-
   const preCommitCache = join(paths.preCommitCache, key);
   mkdirSync(preCommitCache, { recursive: true });
 
+  const mounts: Mount[] = [
+    ...(session
+      ? sessionGitMounts(commonDir, session, target.hostRoot, sandboxProjectRoot)
+      : [
+          { hostPath: target.hostRoot, sandboxPath: sandboxProjectRoot },
+          // A linked worktree's .git file names its git directory inside the shared one by host path.
+          ...(sharedGitDir === undefined ? [] : [{ hostPath: sharedGitDir, sandboxPath: sharedGitDir }]),
+        ]),
+    { hostPath: preCommitCache, sandboxPath: `${SANDBOX_HOME}/.cache/pre-commit` },
+    // Never mount a path inside this agent-writable directory on its own (the image links ~/.local/bin to its
+    // bin instead): an agent can swap that path for a symlink, and Docker follows it on the Mac at the next launch.
+    { hostPath: developerTools, sandboxPath: `${SANDBOX_HOME}/.local/share/aos-tools` },
+    ...spec.stateMounts.map((mount) => ({
+      hostPath: mount.subdir ? join(agentDir, mount.subdir) : agentDir,
+      sandboxPath: mount.sandboxPath,
+    })),
+    ...launchScopedMounts,
+    { hostPath: spoolDir, sandboxPath: CONTAINER_SPOOL_DIR },
+  ];
   const tuning = sandboxTuning(options.hostEnv);
-  const sandbox = redactSandboxEnv(docker({
-    imageName: IMAGE,
-    containerUid: ids.uid,
-    containerGid: ids.gid,
-    ...(tuning.network !== undefined ? { network: tuning.network } : {}),
-    ...(tuning.cpus !== undefined ? { cpus: tuning.cpus } : {}),
-    mounts: [
-      ...(session
-        ? sessionGitMounts(commonDir, session, target.hostRoot, sandboxProjectRoot)
-        : [{ hostPath: target.hostRoot, sandboxPath: sandboxProjectRoot }]),
-      { hostPath: preCommitCache, sandboxPath: `${SANDBOX_HOME}/.cache/pre-commit` },
-      // Never mount a path inside this agent-writable directory on its own (the image links ~/.local/bin to its
-      // bin instead): an agent can swap that path for a symlink, and Docker follows it on the Mac at the next launch.
-      { hostPath: developerTools, sandboxPath: `${SANDBOX_HOME}/.local/share/aos-tools` },
-      ...spec.stateMounts.map((mount) => ({
-        hostPath: mount.subdir ? join(agentDir, mount.subdir) : agentDir,
-        sandboxPath: mount.sandboxPath,
-      })),
-      ...launchScopedMounts,
-      { hostPath: runDir, sandboxPath: markerPath },
-      { hostPath: spoolDir, sandboxPath: containerSpoolDir },
-    ],
-  }) as SandboxProviderWithCreate, Object.keys(agentSecrets));
+  const identity = { name: gitOrEmpty(project.root, "config", "user.name"), email: gitOrEmpty(project.root, "config", "user.email") };
 
   const sync =
     session && target.branch
       ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
       : undefined;
   try {
-    const result = await interactive({
-      name: `aos ${spec.name} (${project.name}${target.branch ? ` @ ${target.branch}` : ""})`,
-      agent: interactiveProvider(spec, argv),
-      sandbox,
-      // A worktree session's own git directory is mounted by aos, so Sandcastle gets an empty repository
-      // of its own instead of the project's, whose git directory it would mount read-write.
-      cwd: anchorDir ? createAnchorRepo(anchorDir) : target.hostRoot,
-      branchStrategy: { type: "head" },
-      env: containerEnv,
-    });
-    return result.exitCode;
+    startContainer({ launchId, name: containerName, image: IMAGE, ids, workdir: sandboxProjectRoot, mounts, tuning });
+    setGitIdentity(containerName, identity);
+    const envFile = join(runDir, "session.env");
+    writeEnvFile(
+      envFile,
+      sessionEnv({
+        terminal: terminalEnv(options.hostEnv),
+        config: spec.configEnv,
+        launch: spec.launchEnv,
+        secrets: selectAgentEnv(spec, secrets),
+        locked: { ...github.env, ...safeDirectoryEnv(safeDirectories) },
+      }),
+    );
+    return await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
   } finally {
     await sync?.finish();
     github.stop();
@@ -258,6 +227,6 @@ function startSessionSync(options: SessionSyncOptions): { finish: () => Promise<
 
 function assertCommittedGitRepo(project: ProjectLocation): void {
   if (gitOrEmpty(project.root, "rev-parse", "--verify", "--quiet", "HEAD") === "") {
-    throw new AosError(`Project ${project.name} has no commits yet. Sandcastle needs one: make a first commit in ${project.root}.`);
+    throw new AosError(`Project ${project.name} has no commits yet. aos needs one: make a first commit in ${project.root}.`);
   }
 }

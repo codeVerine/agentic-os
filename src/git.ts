@@ -4,8 +4,8 @@ import { AosError } from "./errors.ts";
 /**
  * Env additions that stop a `git` process from running a repository's own hooks or spawning an
  * fsmonitor daemon, via the `GIT_CONFIG_*` env vars git reads as if they were `-c` overrides.
- * Shared by every host-side git call aos makes, directly or through Sandcastle, so a hook an agent
- * committed into a project (including one of its own worktrees) never runs on the Mac.
+ * Shared by every host-side git call aos makes, so a hook an agent committed into a project
+ * (including one of its own worktrees) never runs on the Mac.
  */
 export function hookSafeGitEnv(): Record<string, string> {
   return {
@@ -33,9 +33,9 @@ export function safeDirectoryEnv(paths: readonly string[]): Record<string, strin
 }
 
 /**
- * Runs `git` on the host with the same hook and fsmonitor protection aos gives Sandcastle's own
- * git calls (see `hookSafeGitEnv`), so every host-side git call aos makes shares it, no matter the
- * caller's own `env` or the ambient process env it runs under.
+ * Runs `git` on the host with the hook and fsmonitor protection of `hookSafeGitEnv`, so every
+ * host-side git call aos makes shares it, no matter the caller's own `env` or the ambient process
+ * env it runs under.
  */
 export function spawnGit(
   args: readonly string[],

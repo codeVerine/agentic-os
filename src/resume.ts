@@ -1,5 +1,5 @@
-import { findClaudeSessionOnHost, findCodexSessionOnHost } from "@ai-hero/sandcastle";
 import { createReadStream, existsSync, readdirSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { AgentName } from "./agents.ts";
@@ -67,9 +67,8 @@ export function extractExplicitSessionId(agent: AgentName, args: readonly string
  * Finds which of this project's worktrees, or its own checkout (`mainSandboxName`, as used by
  * `--here` and by launches from before worktree support), holds a given session id, by searching that
  * agent's own history under its aos secrets/state directory on the host - the same place a launch
- * mounts into the container. Claude and Codex expose a host-side lookup from Sandcastle directly;
- * Pi's own session files live the same way (one directory per container cwd) but Sandcastle keeps
- * that lookup private, so aos re-implements the same directory scan here. OpenCode keeps sessions
+ * mounts into the container. Claude and Pi keep one directory per container cwd holding a file named
+ * after the session; Codex keeps dated rollout files that record their cwd. OpenCode keeps sessions
  * in a single SQLite database with no documented per-session-id host index, so it is reported as
  * unsupported rather than guessed at.
  */
@@ -97,16 +96,40 @@ async function sessionContainerDir(
 ): Promise<string | undefined> {
   switch (agent) {
     case "claude": {
-      const found = await findClaudeSessionOnHost(sessionId, join(agentStateDir, "projects")).catch(() => undefined);
-      return found?.path ? basename(dirname(found.path)) : undefined;
+      const found = await findClaudeSession(join(agentStateDir, "projects"), sessionId);
+      return found ? basename(dirname(found)) : undefined;
     }
     case "codex": {
-      const found = await findCodexSessionOnHost(sessionId, join(agentStateDir, "sessions")).catch(() => undefined);
-      return found?.path ? await codexSessionCwd(found.path) : undefined;
+      const found = await findCodexRollout(join(agentStateDir, "sessions"), sessionId);
+      return found ? await codexSessionCwd(found) : undefined;
     }
     case "pi":
       return findPiSessionFolder(join(agentStateDir, "sessions"), sessionId);
   }
+}
+
+/** Claude keeps `<projectsDir>/<encoded cwd>/<id>.jsonl`. */
+async function findClaudeSession(projectsDir: string, sessionId: string): Promise<string | undefined> {
+  const entries = await readdir(projectsDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const candidate = join(projectsDir, entry.name, `${sessionId}.jsonl`);
+    if (entry.isDirectory() && existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** Codex keeps `rollout-<timestamp>-<id>.jsonl` somewhere under its dated session directories. */
+async function findCodexRollout(dir: string, sessionId: string): Promise<string | undefined> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isFile() && entry.name.startsWith("rollout-") && entry.name.endsWith(`-${sessionId}.jsonl`)) return path;
+    if (entry.isDirectory()) {
+      const found = await findCodexRollout(path, sessionId);
+      if (found) return found;
+    }
+  }
+  return undefined;
 }
 
 /**

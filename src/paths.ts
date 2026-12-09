@@ -3,7 +3,6 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { AosError } from "./errors.ts";
-import { readTextFileInside } from "./fsutil.ts";
 import { gitOrEmpty } from "./git.ts";
 
 export interface AosPaths {
@@ -91,8 +90,8 @@ export function locateProject(cwd: string): ProjectLocation {
 }
 
 /**
- * Sandcastle mounts `root/.git` and, when that is a gitdir file, the directory two levels above the gitdir it
- * names, both at their host paths. For a linked worktree with an absolute gitdir that second mount is exactly the
+ * `aos <agent> --here` mounts `root` and, when `root/.git` is a gitdir file, the directory two levels above the
+ * gitdir it names at its host path. For a linked worktree with an absolute gitdir that second mount is exactly the
  * main repository's git directory; for any other gitdir file (such as `--separate-git-dir`) it can be an arbitrary
  * ancestor like the home directory, so only linked worktrees are accepted.
  * A relative gitdir resolves against the container path of `root` instead, and a submodule's `core.worktree`
@@ -130,15 +129,7 @@ export function assertGitMetadataMountable(root: string): void {
 }
 
 /**
- * Sandcastle copies the values in `<root>/.sandcastle/.env` into the container, and reads that file on the host
- * through any symlink. A symlink planted in the project would send a host-only file's values to the agent.
- */
-export function assertProjectEnvNotLinked(root: string): void {
-  readTextFileInside(root, join(root, ".sandcastle", ".env"));
-}
-
-/**
- * Host path of the shared git directory Sandcastle mounts at that same path for a linked worktree, or
+ * Host path of the shared git directory a `--here` launch mounts at that same path for a linked worktree, or
  * undefined when `root/.git` is a directory (a main checkout keeps its git directory inside the project mount).
  */
 export function sharedGitDirMount(root: string): string | undefined {

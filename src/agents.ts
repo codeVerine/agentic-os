@@ -1,4 +1,3 @@
-import { claudeCode, codex, opencode, pi, type AgentProvider } from "@ai-hero/sandcastle";
 import type { DefaultsFile } from "./defaults.ts";
 import { SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
@@ -164,28 +163,4 @@ export function agentSpec(name: string): AgentSpec {
     throw new AosError(`Unknown agent "${name}". Expected one of: ${AGENT_NAMES.join(", ")}.`);
   }
   return AGENTS[name];
-}
-
-/**
- * Sandcastle's built-in providers always pass `--model`, which would skip the
- * agent's own model picker. aos keeps the provider and replaces only the
- * interactive argv, so the agent starts exactly as it does when typed on the host.
- */
-export function interactiveProvider(spec: AgentSpec, argv: readonly string[]): AgentProvider {
-  const base = sandcastleProvider(spec.name);
-  return { ...base, buildInteractiveArgs: () => [...argv] };
-}
-
-function sandcastleProvider(name: AgentName): AgentProvider {
-  // The model argument is unused: buildInteractiveArgs is replaced above.
-  switch (name) {
-    case "claude":
-      return claudeCode("default");
-    case "codex":
-      return codex("default");
-    case "pi":
-      return pi("default");
-    case "opencode":
-      return opencode("default");
-  }
 }

@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
-import { assertImageMatchesHost, hostIds, IMAGE, SANDBOX_HOME } from "./docker.ts";
+import { hardeningArgs, newLaunchId } from "./container.ts";
+import { assertImageMatchesHost, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
+import { sandboxTuning } from "./hardening.ts";
 import { terminalEnv } from "./hostenv.ts";
 import { type AosPaths, assertInitialised } from "./paths.ts";
 import { ensureAgentStateDirs, missingLoginFiles } from "./secrets.ts";
@@ -20,16 +21,18 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
 
   const containerEnv = { ...terminalEnv(hostEnv), ...spec.configEnv };
+  const launchId = newLaunchId();
   const args = [
     "run",
     "--rm",
     process.stdin.isTTY ? "-it" : "-i",
     "--name",
-    `aos-login-${spec.name}-${randomBytes(4).toString("hex")}`,
+    `aos-login-${spec.name}-${launchId}`,
+    "--label",
+    `${LAUNCH_LABEL}=${launchId}`,
+    ...hardeningArgs(sandboxTuning(hostEnv).pidsLimit),
     "--user",
     `${ids.uid}:${ids.gid}`,
-    "--security-opt",
-    "no-new-privileges",
     "--workdir",
     SANDBOX_HOME,
     ...Object.keys(containerEnv).flatMap((key) => ["--env", key]),

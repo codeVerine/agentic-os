@@ -109,8 +109,7 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
   }
 
   try {
-    const tuned = describeTuning(sandboxTuning());
-    report("ok", "tuning", tuned ?? "defaults (set AOS_NETWORK and/or AOS_CPUS to constrain sessions)");
+    report("ok", "tuning", describeTuning(sandboxTuning()));
   } catch (error) {
     if (!(error instanceof AosError)) throw error;
     report("fail", "tuning", error.message);

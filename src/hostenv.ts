@@ -13,6 +13,8 @@ const KEPT_HOST_VARS = new Set([
   "USER",
   "AOS_NETWORK",
   "AOS_CPUS",
+  "AOS_MEMORY",
+  "AOS_PIDS_LIMIT",
   "DOCKER_CERT_PATH",
   "DOCKER_CONFIG",
   "DOCKER_CONTEXT",
@@ -24,14 +26,12 @@ const KEPT_HOST_VARS = new Set([
 const TERMINAL_VARS = ["COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
 
 /**
- * Environment for the aos process while it drives Sandcastle and Docker.
- *
- * Sandcastle copies host variables named in a project's `.sandcastle/.env`
- * into the container, so everything except what Docker needs is dropped.
- * Sandcastle also runs host git in the project; `hookSafeGitEnv` keeps that
- * git from running repository hooks or an fsmonitor daemon.
+ * Environment for the aos process while it drives Docker, git and treehouse on the Mac. Only what those
+ * need is kept, so variables such as `GIT_DIR` or `GIT_CONFIG_*` in the user's shell cannot redirect
+ * aos's own git calls, and `hookSafeGitEnv` keeps every host git process from running repository hooks
+ * or an fsmonitor daemon. Tools that need the user's own environment get it from `hostToolEnv`.
  */
-export function sandcastleHostEnv(hostEnv: NodeJS.ProcessEnv, home = homedir()): Record<string, string> {
+export function aosHostEnv(hostEnv: NodeJS.ProcessEnv, home = homedir()): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(hostEnv)) {
     if (value !== undefined && (KEPT_HOST_VARS.has(key) || key.startsWith("LC_"))) env[key] = value;

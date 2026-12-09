@@ -86,9 +86,9 @@ COPY --chmod=755 gh-wrapper.sh /usr/local/bin/gh
 # agent user, so the path is trusted here. The path is fixed, aos-owned and read-only.
 RUN printf '[credential "https://github.com"]\n\thelper = !node /usr/local/lib/aos/aos-github.mjs credential\n\tuseHttpPath = true\n[safe]\n\tdirectory = /mnt/aos-host-git\n' > /etc/gitconfig
 
-# Sandcastle's docker provider runs the container as --user <host uid>:<host gid>
-# and refuses to start when the image user does not match, so the base image's
-# "node" user is renamed to "agent" and moved to the host's UID/GID.
+# aos runs every container as --user <host uid>:<host gid> and refuses an image whose
+# user does not match, so the base image's "node" user is renamed to "agent" and moved
+# to the host's UID/GID.
 ARG AGENT_UID=1000
 ARG AGENT_GID=1000
 RUN groupmod -o -g "$AGENT_GID" node \
@@ -109,7 +109,6 @@ RUN install -d -o "$AGENT_UID" -g "$AGENT_GID" \
     /home/agent/.local/state \
     /home/agent/.pi \
     /home/agent/.pi/agent \
-    /home/agent/workspace \
   && ln -s /home/agent/.local/share/aos-tools/bin /home/agent/.local/bin
 
 # The persistent tool directory is shared by every project and agent, so it comes last on PATH: a binary
@@ -127,8 +126,8 @@ ENV LANG=en_US.UTF-8 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     PI_SKIP_VERSION_CHECK=1
 
-# No setuid or setgid binaries (su, mount, passwd, ...): the agent user has no route back to root, even from a
-# process aos did not start under setpriv --no-new-privs. Kept as the last root step so it covers every package.
+# No setuid or setgid binaries (su, mount, passwd, ...): the agent user has no route back to root. Kept as the
+# last root step so it covers every package. The launcher also sets no_new_privs on every container process.
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
 USER ${AGENT_UID}:${AGENT_GID}

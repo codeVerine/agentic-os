@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AosError } from "./errors.ts";
 
@@ -20,21 +20,21 @@ export function hostIds(): HostIds {
   return { uid: process.getuid(), gid: process.getgid() };
 }
 
-function docker(args: readonly string[]): { ok: boolean; stdout: string; stderr: string } {
+export function dockerSync(args: readonly string[]): { ok: boolean; stdout: string; stderr: string } {
   const result = spawnSync("docker", args, { encoding: "utf8" });
   if (result.error) return { ok: false, stdout: "", stderr: result.error.message };
   return { ok: result.status === 0, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 }
 
 export function dockerServerVersion(): { version?: string; error?: string } {
-  const result = docker(["version", "--format", "{{.Server.Version}}"]);
+  const result = dockerSync(["version", "--format", "{{.Server.Version}}"]);
   return result.ok ? { version: result.stdout } : { error: result.stderr || "docker version failed" };
 }
 
 /** Where the docker CLI connects, for diagnostics: DOCKER_HOST or the current context's endpoint. */
 export function dockerEndpoint(): string {
   if (process.env.DOCKER_HOST) return `DOCKER_HOST=${process.env.DOCKER_HOST}`;
-  const result = docker(["context", "inspect", "--format", "{{.Name}} ({{.Endpoints.docker.Host}})"]);
+  const result = dockerSync(["context", "inspect", "--format", "{{.Name}} ({{.Endpoints.docker.Host}})"]);
   return result.ok ? `context ${result.stdout}` : "default endpoint";
 }
 
@@ -60,7 +60,7 @@ export interface ImageConfig {
 
 /** The image's configuration, or undefined when the image is not built. */
 export function imageConfig(image = IMAGE): ImageConfig | undefined {
-  const result = docker(["image", "inspect", image, "--format", "{{json .Config}}"]);
+  const result = dockerSync(["image", "inspect", image, "--format", "{{json .Config}}"]);
   return result.ok ? (JSON.parse(result.stdout) as ImageConfig) : undefined;
 }
 
@@ -112,46 +112,34 @@ export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
   return result.status ?? 1;
 }
 
-const LAUNCH_MARKER_DIR = "/mnt/aos-launch";
+/** Label on every container aos starts for a launch, holding that launch's random id. */
+export const LAUNCH_LABEL = "aos.launch";
+
+/** Force-removes the launch's container, running or stopped. Synchronous so it can run in an exit handler. */
+export function removeLaunchContainers(launchId: string): void {
+  const found = dockerSync(["ps", "-aq", "--no-trunc", "--filter", `label=${LAUNCH_LABEL}=${launchId}`]);
+  const ids = found.ok ? found.stdout.split("\n").filter(Boolean) : [];
+  if (ids.length > 0) dockerSync(["rm", "-f", ...ids]);
+}
 
 /**
- * Container path a launch mounts its private run directory at. Sandcastle names its containers
- * itself and does not expose the name, but the mount destination is unique to one launch, so it
- * identifies exactly that launch's container.
+ * Stopped containers left behind by launches that could not clean up: those carrying the launch label, and
+ * those Sandcastle started from the aos image (`sandcastle-*`) before aos ran containers itself.
  */
-export function launchMarkerPath(runDir: string): string {
-  return `${LAUNCH_MARKER_DIR}/${basename(runDir)}`;
-}
-
-/** Force-removes the container, running or stopped, that mounts `markerPath`. Synchronous so it can run in an exit handler. */
-export function removeLaunchContainers(markerPath: string): void {
-  const found = docker(["ps", "-aq", "--no-trunc", "--filter", `volume=${markerPath}`]);
-  const ids = found.ok ? found.stdout.split("\n").filter(Boolean) : [];
-  if (ids.length > 0) docker(["rm", "-f", ...ids]);
-}
-
-/** Stopped containers started from the aos image by Sandcastle, left behind by sessions that could not clean up. */
 export function leftoverContainers(image = IMAGE): string[] {
-  const result = docker([
-    "ps",
-    "-aq",
-    "--no-trunc",
-    "--filter",
-    `ancestor=${image}`,
-    "--filter",
-    "name=^sandcastle-",
-    "--filter",
-    "status=exited",
-    "--filter",
-    "status=dead",
-  ]);
-  return result.ok ? result.stdout.split("\n").filter(Boolean) : [];
+  const stopped = ["--filter", "status=exited", "--filter", "status=dead"];
+  const ids = new Set<string>();
+  for (const filters of [["--filter", `label=${LAUNCH_LABEL}`], ["--filter", `ancestor=${image}`, "--filter", "name=^sandcastle-"]]) {
+    const result = dockerSync(["ps", "-aq", "--no-trunc", ...filters, ...stopped]);
+    if (result.ok) for (const id of result.stdout.split("\n").filter(Boolean)) ids.add(id);
+  }
+  return [...ids];
 }
 
 /** Removes the given containers; `removed` counts those docker confirmed, `error` is docker's stderr when any failed. */
 export function removeContainers(ids: readonly string[]): { removed: number; error?: string } {
   if (ids.length === 0) return { removed: 0 };
-  const result = docker(["rm", ...ids]);
+  const result = dockerSync(["rm", ...ids]);
   const removed = result.stdout.split("\n").filter(Boolean).length;
   return result.ok ? { removed } : { removed, error: result.stderr };
 }
