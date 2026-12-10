@@ -132,10 +132,10 @@ describe("survivingWorktreeContainers", () => {
     const saved = process.env.DOCKER_HOST;
     process.env.DOCKER_HOST = "unix:///current.sock";
     try {
-      assert.equal(survivingWorktreeContainers("wt-1", "unix:///other.sock"), undefined);
+      assert.equal(survivingWorktreeContainers("wt-1", "DOCKER_HOST=unix:///other.sock"), undefined);
       assert.deepEqual(calls(), []);
       process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
-      assert.deepEqual(survivingWorktreeContainers("wt-1", "unix:///current.sock"), ["aos-claude-old"]);
+      assert.deepEqual(survivingWorktreeContainers("wt-1", "DOCKER_HOST=unix:///current.sock"), ["aos-claude-old"]);
       assert.deepEqual(calls(), ["ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
     } finally {
       if (saved === undefined) delete process.env.DOCKER_HOST;
@@ -222,7 +222,7 @@ describe("runArgs", () => {
 
   test("the main process is a watchdog on the host heartbeat, selected as the entrypoint", () => {
     const script = watchdogScript();
-    assert.match(script, new RegExp(`f=${LIVENESS_FILE.replaceAll("/", "\\/")}; last=; idle=0; while \\[ -f "\\$f" \\]`));
+    assert.match(script, new RegExp(`f=${LIVENESS_FILE.replaceAll("/", "\\/")}; last=; idle=0; while :; do`));
     assert.match(script, /stat -c %Y/);
     assert.deepEqual(valuesOf(runArgs(session), "--entrypoint"), ["/bin/sh"]);
   });
