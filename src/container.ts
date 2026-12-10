@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { dockerSync, type HostIds, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
+import { dockerSync, type HostIds, LAUNCH_LABEL, SANDBOX_HOME, WORKTREE_LABEL } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import type { SandboxTuning } from "./hardening.ts";
 
@@ -21,6 +21,9 @@ export interface SessionContainer {
   readonly workdir: string;
   readonly mounts: readonly Mount[];
   readonly tuning: SandboxTuning;
+  /** Registry id of the worktree this launch writes to, stamped as a label so later commands can
+   * tell whether an earlier container for the same worktree is still running. Absent for --here. */
+  readonly worktreeId?: string;
 }
 
 export function newLaunchId(): string {
@@ -76,7 +79,7 @@ export const LIVENESS_STALE_SECONDS = 30;
  * and only aos touches it, so nothing in the container can keep it fresh.
  */
 export function watchdogScript(file: string = LIVENESS_FILE, staleSeconds: number = LIVENESS_STALE_SECONDS, intervalSeconds: number = 5): string {
-  return `f=${file}; last=; idle=0; while [ -f "$f" ]; do m=$(stat -c %Y "$f" 2>/dev/null) || break; if [ "$m" != "$last" ]; then last=$m; idle=0; fi; [ $idle -le ${staleSeconds} ] || break; sleep ${intervalSeconds}; idle=$((idle + ${intervalSeconds})); done`;
+  return `f=${file}; last=; idle=0; while [ -f "$f" ]; do m=$(stat -c %Y "$f" 2>/dev/null) || m=__stat_failed__; if [ "$m" != "__stat_failed__" ] && [ "$m" != "$last" ]; then last=$m; idle=0; fi; [ $idle -le ${staleSeconds} ] || break; sleep ${intervalSeconds}; idle=$((idle + ${intervalSeconds})); done`;
 }
 
 /** Container path of the directory holding only the session env file, mounted read-write so the exec wrapper can unlink it. */
@@ -102,6 +105,7 @@ export function runArgs(container: SessionContainer): string[] {
     container.name,
     "--label",
     `${LAUNCH_LABEL}=${container.launchId}`,
+    ...(container.worktreeId === undefined ? [] : ["--label", `${WORKTREE_LABEL}=${container.worktreeId}`]),
     // The image's own entrypoint is an idle sleep for plain runs; select the shell explicitly so the
     // watchdog arguments after the image name replace it instead of appending to it.
     "--entrypoint",
@@ -142,16 +146,17 @@ export function execArgs(name: string, envFile: string, argv: readonly string[],
 
 /**
  * The agent's `docker exec` argv: a wrapper that unlinks the session env file (already loaded into this
- * process's environment by Docker), touches the `.started` marker beside it, and only then starts the
- * agent, so the plaintext keys exist on disk for seconds, not the whole session. The marker lets the
- * host tell a started agent's nonzero exit apart from a Docker exec that was rejected before the
- * agent ever ran. `launchPrefix` is the optional `fetch && setup &&` chain.
+ * process's environment by Docker), changes into the workdir, runs any launch preparation, touches the
+ * `.started` marker, and only then exec's the agent, so the plaintext keys exist on disk for seconds,
+ * not the whole session, and the marker means preparation finished. The host latches the marker via a
+ * directory watch while the agent runs: the marker file itself sits in a mount the agent inherits, so
+ * its later absence proves nothing. `launchPrefix` is the optional `fetch && setup &&` chain.
  */
 export function agentExecArgv(workdir: string, launchPrefix: string, command: string, args: readonly string[]): string[] {
   return [
     "sh",
     "-c",
-    `rm -f "$1" && touch "${SESSION_ENV_STARTED_FILE}" && shift && cd "$1" && shift && ${launchPrefix}exec "$@"`,
+    `rm -f "$1" && shift && cd "$1" && shift && ${launchPrefix}touch "${SESSION_ENV_STARTED_FILE}" && exec "$@"`,
     "aos",
     SESSION_ENV_FILE,
     workdir,

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { basename } from "node:path";
 import { AosError } from "./errors.ts";
+import { survivingWorktreeContainers } from "./docker.ts";
 import { deleteBranch, isMergedInto, isWorktreeClean, mainCheckout, mergeLocally } from "./git.ts";
 import { type AosPaths, gitCommonDir, locateProject } from "./paths.ts";
 import { formatLandingReview, landingReview } from "./landing.ts";
@@ -203,6 +204,10 @@ async function pruneWorktrees(cwd: string, paths: AosPaths): Promise<number> {
 
 function pruneOne(paths: AosPaths, key: string, mainRoot: string, record: WorktreeRecord): PruneOutcome {
   if (!existsSync(record.worktreePath)) {
+    if (survivingWorktreeContainers(record.id)?.length !== 0) {
+      console.log(`aos: ${record.id} (${record.branch}) is gone from disk but its container state is unconfirmed or still running; skipping it.`);
+      return "kept";
+    }
     console.log(`aos: ${record.id} (${record.branch}) is gone from disk; dropping it from the registry.`);
     removeSessionGitDir(sessionGitPaths(paths, key, record.id));
     return "removed";
@@ -239,6 +244,16 @@ function removeOne(
   force: boolean,
   status: readonly TreehouseStatusEntry[] | undefined,
 ): void {
+  // A surviving container from an earlier launch still has this worktree mounted read-write:
+  // returning the lease (or dropping the record) could hand the folder to another session under
+  // it. Applies even with --force; stop the container first. Unknown Docker state also blocks.
+  const survivors = survivingWorktreeContainers(record.id);
+  if (survivors === undefined) {
+    throw new AosError(`Cannot remove ${record.id}: Docker state for its containers could not be confirmed, so aos cannot tell whether an earlier container still has ${record.worktreePath} mounted.`);
+  }
+  if (survivors.length > 0) {
+    throw new AosError(`Cannot remove ${record.id}: container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree. Stop them first (docker stop ${survivors.join(" ")}), then remove it again.`);
+  }
   const ended = leaseEnded(record, status);
   if (!force) {
     const pid = liveHolderPid(record, status);

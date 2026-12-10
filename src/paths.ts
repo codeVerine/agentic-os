@@ -73,6 +73,29 @@ export function assertInitialised(paths: AosPaths): void {
   if (!existsSync(paths.secrets)) throw new AosError(`${paths.secrets} does not exist. Run "aos init" first.`);
 }
 
+/**
+ * Refuses a state root inside the project checkout: a session mounts that checkout read-write, so
+ * a nested state root (AOS_ROOT under the project) would expose secrets and the private run
+ * directories to the agent and defeat their dedicated mounts. Paths are canonicalized so a
+ * symlinked spelling of the same directory is still caught.
+ */
+export function assertStateRootOutsideProject(stateRoot: string, projectRoot: string): void {
+  const canonical = (path: string): string => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return resolve(path);
+    }
+  };
+  const root = canonical(stateRoot);
+  const project = canonical(projectRoot);
+  if (root === project || root.startsWith(project + sep)) {
+    throw new AosError(
+      `The aos state root ${stateRoot} is inside the project checkout ${projectRoot}, which a session mounts read-write: the agent could reach the state root (including secrets) through that mount. Point the state root (AOS_ROOT) outside the project checkout.`,
+    );
+  }
+}
+
 export function locateProject(cwd: string): ProjectLocation {
   const here = realpathOrThrow(cwd, `Current directory ${cwd} does not exist.`);
   const root = gitRoot(here);

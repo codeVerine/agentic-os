@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, beforeEach, describe, test } from "node:test";
 import {
   agentExecArgv,
@@ -24,7 +25,7 @@ import {
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { contextHash, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers } from "../src/docker.ts";
+import { contextHash, dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
 import { loginAgent } from "../src/login.ts";
 import { AGENT_SPECS } from "../src/agents.ts";
 import { aosPaths } from "../src/paths.ts";
@@ -47,7 +48,8 @@ echo "$@" >> "${callLog}"
 case "$1" in
   exec) if [ -n "$FAKE_DOCKER_EXEC_SIGNAL" ]; then kill -s "$FAKE_DOCKER_EXEC_SIGNAL" $$; fi
     exit "\${FAKE_DOCKER_EXEC_STATUS:-0}" ;;
-  ps) if [ -n "$FAKE_DOCKER_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
+  ps) if [ -n "$FAKE_DOCKER_HANG" ]; then trap "" TERM; sleep 30; fi
+    if [ -n "$FAKE_DOCKER_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
     printf '%s' "$FAKE_DOCKER_PS" ;;
   rm) shift; status=0
     for arg in "$@"; do
@@ -79,6 +81,7 @@ beforeEach(() => {
   rmSync(callLog, { force: true });
   delete process.env.FAKE_DOCKER_PS;
   delete process.env.FAKE_DOCKER_PS_FAIL;
+  delete process.env.FAKE_DOCKER_HANG;
   delete process.env.FAKE_DOCKER_RECORD_ENV;
   delete process.env.FAKE_DOCKER_IMAGE_CONFIG;
   delete process.env.FAKE_DOCKER_RM_FAIL;
@@ -108,6 +111,29 @@ describe("removeLaunchContainers", () => {
     process.env.FAKE_DOCKER_PS = "aaa111\n";
     process.env.FAKE_DOCKER_RM_FAIL = "aaa111";
     assert.match(removeLaunchContainers("0123456789ab") ?? "", /Could not remove the container for launch 0123456789ab: docker rm failed/);
+  });
+});
+
+describe("survivingWorktreeContainers", () => {
+  test("lists running containers labelled with the worktree id", () => {
+    process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
+    assert.deepEqual(survivingWorktreeContainers("wt-1"), ["aos-claude-old"]);
+    assert.deepEqual(calls(), ["ps --filter label=aos.worktree=wt-1 --filter status=running --format {{.Names}}"]);
+  });
+
+  test("empty when none survive, undefined when Docker state is unknown", () => {
+    process.env.FAKE_DOCKER_PS = "";
+    assert.deepEqual(survivingWorktreeContainers("wt-1"), []);
+    process.env.FAKE_DOCKER_PS_FAIL = "1";
+    assert.equal(survivingWorktreeContainers("wt-1"), undefined);
+  });
+
+  test("dockerSync kills a client that ignores SIGTERM at its timeout", () => {
+    process.env.FAKE_DOCKER_HANG = "1";
+    const start = Date.now();
+    const result = dockerSync(["ps"], 300);
+    assert.equal(result.ok, false);
+    assert.ok(Date.now() - start < 5_000, `took ${Date.now() - start}ms`);
   });
 });
 
@@ -186,7 +212,11 @@ describe("runArgs", () => {
     assert.deepEqual(valuesOf(runArgs(session), "--entrypoint"), ["/bin/sh"]);
   });
 
-  test("watchdog survives heartbeat changes past the stale window and expires once they stop", async () => {
+  // The watchdog command uses GNU stat, which stock macOS stat rejects; it runs inside Linux
+  // containers in production, and the Docker smoke test exercises it there.
+  const linuxOnly = { skip: process.platform === "linux" ? false : "needs GNU stat (Linux)" };
+
+  test("watchdog survives heartbeat changes past the stale window and expires once they stop", linuxOnly, async () => {
     const dir = join(base, "watchdog");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, "alive");
@@ -220,6 +250,11 @@ describe("runArgs", () => {
     for (const args2 of [args, runArgs(session)]) assert.equal(args2.some((arg) => arg.includes("proxy.invalid")), false);
   });
 
+  test("stamps the worktree label when a worktree id is given", () => {
+    assert.deepEqual(valuesOf(runArgs({ ...session, worktreeId: "wt-9" }), "--label"), ["aos.launch=0123456789ab", "aos.worktree=wt-9"]);
+    assert.deepEqual(valuesOf(runArgs(session), "--label"), ["aos.launch=0123456789ab"]);
+  });
+
   test("mounts each path once, read-only where asked", () => {
     assert.deepEqual(valuesOf(runArgs(session), "--mount"), [
       "type=bind,source=/Users/me/app,target=/home/agent/projects/app-1a2b3c4d",
@@ -237,6 +272,30 @@ describe("runArgs", () => {
     assert.deepEqual(valuesOf(runArgs({ ...session, tuning: { pidsLimit: 4096, network: "solo" } }), "--network"), ["solo"]);
   });
 });
+
+  test(
+    "watchdog does not exit at once when stat keeps failing, but expires by the stale bound",
+    { skip: process.platform === "linux" ? false : "needs GNU stat (Linux)" },
+    async () => {
+    const dir = join(base, "watchdog-statfail");
+    const fakeBin = join(dir, "bin");
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, "stat"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(fakeBin, "stat"), 0o755);
+    const file = join(dir, "alive");
+    writeFileSync(file, "");
+    const child = spawn("sh", ["-c", watchdogScript(file, 2, 1)], { stdio: "ignore", env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } });
+    const running = (): boolean => child.exitCode === null && child.signalCode === null;
+    const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await wait(1_500);
+      assert.equal(running(), true);
+      for (let i = 0; i < 30 && running(); i++) await wait(200);
+      assert.equal(running(), false);
+    } finally {
+      if (running()) child.kill();
+    }
+  });
 
 describe("mountSpec", () => {
   test("quotes fields holding a comma or quote as one CSV field", () => {
@@ -328,7 +387,7 @@ describe("agentExecArgv", () => {
     assert.deepEqual(agentExecArgv("/home/agent/projects/app", "(git fetch -q host >/dev/null 2>&1 || true) && ", "claude", ["--resume"]), [
       "sh",
       "-c",
-      `rm -f "$1" && touch "${SESSION_ENV_MOUNT}/.started" && shift && cd "$1" && shift && (git fetch -q host >/dev/null 2>&1 || true) && exec "$@"`,
+      `rm -f "$1" && shift && cd "$1" && shift && (git fetch -q host >/dev/null 2>&1 || true) && touch "${SESSION_ENV_MOUNT}/.started" && exec "$@"`,
       "aos",
       SESSION_ENV_FILE,
       "/home/agent/projects/app",
@@ -351,6 +410,21 @@ describe("agentExecArgv", () => {
     assert.equal(existsSync(envPath), false);
     assert.equal(existsSync(join(dir, ".started")), true);
     assert.equal(existsSync(marker), true);
+  });
+
+  test("a failing setup prefix leaves no started marker, though the env file is removed", () => {
+    const dir = join(base, "exec-wrapper-setupfail");
+    mkdirSync(join(dir, "work"), { recursive: true });
+    const envPath = join(dir, "session.env");
+    writeFileSync(envPath, "KEY=secret\n");
+    const argv = agentExecArgv(join(dir, "work"), "false && ", "sh", ["-c", "touch should-not-run"]).map((a) =>
+      a === SESSION_ENV_FILE ? envPath : a.replaceAll(SESSION_ENV_MOUNT, dir),
+    );
+    const result = spawnSync("sh", argv.slice(1), { encoding: "utf8", cwd: dir });
+    assert.notEqual(result.status, 0);
+    assert.equal(existsSync(envPath), false);
+    assert.equal(existsSync(join(dir, ".started")), false);
+    assert.equal(existsSync(join(dir, "work", "should-not-run")), false);
   });
 });
 
@@ -447,6 +521,35 @@ describe("cleanupOnExit", () => {
   });
 });
 
+describe("heartbeat writer", () => {
+  test("becomes ready, touches, and stops once its stdin closes (parent gone)", async () => {
+    const dir = join(base, "heartbeat-writer");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "alive");
+    writeFileSync(file, "");
+    const module = fileURLToPath(new URL("../src/heartbeat.ts", import.meta.url));
+    const child = spawn(process.execPath, [module, file, "200"], { stdio: ["pipe", "pipe", "pipe"] });
+    let output = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    try {
+      for (let i = 0; i < 50 && !output.includes("ready"); i++) await new Promise((r) => setTimeout(r, 100));
+      assert.match(output, /ready/);
+      const touchedAt = statSync(file).mtimeMs;
+      assert.ok(Date.now() - touchedAt < 5_000, "heartbeat file was not touched");
+      child.stdin?.end();
+      await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("writer did not exit after stdin closed")), 5_000))]);
+      const stoppedAt = statSync(file).mtimeMs;
+      await new Promise((r) => setTimeout(r, 700));
+      assert.equal(statSync(file).mtimeMs, stoppedAt);
+    } finally {
+      if (child.exitCode === null) child.kill();
+    }
+  });
+});
+
 describe("real Docker exec process", () => {
   // The hermetic tests above assert flag strings; this one (where Docker is available) checks the process
   // that actually runs commands: host UID/GID, NoNewPrivs, empty CapBnd, no proxy credentials from the
@@ -457,6 +560,7 @@ describe("real Docker exec process", () => {
     const dir = join(base, `docker-smoke-${newLaunchId()}`);
     mkdirSync(join(dir, "liveness"), { recursive: true });
     mkdirSync(join(dir, "work"), { recursive: true });
+    mkdirSync(join(dir, "session-env"), { recursive: true });
     mkdirSync(join(dir, "config"), { recursive: true });
     writeFileSync(join(dir, "config", "config.json"), JSON.stringify({ proxies: { default: { httpProxy: "http://user:s3cr3t@proxy.invalid:8080", httpsProxy: "http://user:s3cr3t@proxy.invalid:8080" } } }));
     const savedConfig = process.env.DOCKER_CONFIG;
@@ -477,6 +581,7 @@ describe("real Docker exec process", () => {
       mounts: [
         { hostPath: join(dir, "work"), sandboxPath: "/work" },
         { hostPath: join(dir, "liveness"), sandboxPath: "/mnt/aos-liveness", readonly: true },
+        { hostPath: join(dir, "session-env"), sandboxPath: SESSION_ENV_MOUNT },
       ],
       tuning: { pidsLimit: 4096 },
     };
@@ -488,27 +593,36 @@ describe("real Docker exec process", () => {
       assert.equal(run.status, 0, `docker run failed: ${run.stderr}`);
       createdId = run.stdout.trim();
       assert.ok(createdId, "docker run returned no container id");
-      const envFile = join(dir, "session.env");
-      writeEnvFile(envFile, {});
+      const envFile = join(dir, "session-env", "session.env");
+      writeEnvFile(envFile, { AOS_SMOKE_EXPECTED: "delivered-123" });
       const exec = spawnSync(
         realDocker as string,
-        execArgs(name, envFile, ["sh", "-c", 'echo uid=$(id -u) gid=$(id -g); grep -E "^(NoNewPrivs|CapBnd):" /proc/self/status'], false),
+        execArgs(name, envFile, agentExecArgv("/work", "", "sh", [
+          "-c",
+          'echo uid=$(id -u) gid=$(id -g); grep -E "^(NoNewPrivs|CapBnd):" /proc/self/status; echo "smoke=$AOS_SMOKE_EXPECTED"; if [ ! -e /mnt/aos-session-env/session.env ]; then echo env-unlinked; fi; if touch /mnt/aos-liveness/alive 2>/dev/null; then echo heartbeat-writable; else echo heartbeat-readonly; fi',
+        ]), false),
         { encoding: "utf8", timeout: 60_000 },
       );
       assert.equal(exec.status, 0, `docker exec failed: ${exec.stderr}`);
       assert.match(exec.stdout, new RegExp(`uid=${ids.uid} gid=${ids.gid}`));
       assert.match(exec.stdout, /NoNewPrivs:\s+1/);
       assert.match(exec.stdout, /CapBnd:\s+0000000000000000/);
+      assert.match(exec.stdout, /smoke=delivered-123/);
+      assert.match(exec.stdout, /env-unlinked/);
+      assert.match(exec.stdout, /heartbeat-readonly/);
+      assert.equal(exec.stdout.includes("heartbeat-writable"), false);
+      assert.equal(existsSync(envFile), false);
       const inspect = spawnSync(realDocker as string, ["inspect", name, "--format", "{{json .Config.Env}}"], { encoding: "utf8" });
       assert.equal(inspect.status, 0, inspect.stderr);
       const env = JSON.parse(inspect.stdout) as string[];
       assert.equal(env.some((v) => v.includes("s3cr3t") || v.includes("proxy.invalid")), false, env.join(" "));
       assert.ok(env.includes("HTTP_PROXY="), env.join(" "));
       // The heartbeat file is never touched again: the watchdog must stop the container and --rm remove it.
-      let removed = false;
+      let removed: boolean = false;
       for (let i = 0; i < 25 && !removed; i++) {
         await new Promise((resolve) => setTimeout(resolve, 2_000));
-        const ps = spawnSync(realDocker as string, ["ps", "-q", "--filter", `id=${createdId}`], { encoding: "utf8" });
+        const ps: { status: number | null; stdout: string; stderr: string } = spawnSync(realDocker as string, ["ps", "-aq", "--filter", `id=${createdId}`], { encoding: "utf8" });
+        assert.equal(ps.status, 0, ps.stderr);
         removed = ps.stdout.trim() === "";
       }
       assert.ok(removed, `container ${createdId} was not removed after heartbeat expiry`);
@@ -559,7 +673,7 @@ describe("real Docker exec process", () => {
 });
 
 describe("login proxy forwarding", () => {
-  test("login gets only the agent's proxy variables from secrets/env, never its keys", () => {
+  test("login proxy reaches the process only via the private env file, never keys or container config", () => {
     const paths = aosPaths(join(base, "login-root"));
     mkdirSync(paths.secrets, { recursive: true });
     writeFileSync(paths.secretsEnv, "[claude]\nHTTP_PROXY=http://proxy.example:8080\nANTHROPIC_API_KEY=login-secret-should-not-pass\n", { mode: 0o600 });
@@ -572,9 +686,11 @@ describe("login proxy forwarding", () => {
     assert.ok(spec);
     loginAgent(spec, [], paths, {});
     const log = readFileSync(callLog, "utf8");
-    assert.match(log, /env:http:\/\/proxy\.example:8080\|/);
+    assert.equal(log.includes("proxy.example:8080"), false);
     assert.equal(log.includes("login-secret-should-not-pass"), false);
-    assert.match(log, /--env HTTP_PROXY(\s|$)/);
+    assert.match(log, /--entrypoint \/bin\/sh/);
+    assert.match(log, /rm -f/);
+    assert.equal(/--env HTTP_PROXY(\s|$)/.test(log), false);
   });
 });
 

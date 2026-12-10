@@ -20,10 +20,10 @@ export function hostIds(): HostIds {
   return { uid: process.getuid(), gid: process.getgid() };
 }
 
-export function dockerSync(args: readonly string[]): { ok: boolean; stdout: string; stderr: string } {
-  // Bounded so a stalled Docker client cannot block cleanup (or any caller) forever; a timeout
-  // arrives as result.error and reports as a normal failure.
-  const result = spawnSync("docker", args, { encoding: "utf8", timeout: 30_000 });
+export function dockerSync(args: readonly string[], timeoutMs: number = 30_000): { ok: boolean; stdout: string; stderr: string } {
+  // Bounded so a stalled Docker client cannot block cleanup (or any caller) forever. SIGKILL, not
+  // the default SIGTERM: a client that ignores SIGTERM would otherwise still be waited on.
+  const result = spawnSync("docker", args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL" });
   if (result.error) return { ok: false, stdout: "", stderr: result.error.message };
   return { ok: result.status === 0, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 }
@@ -130,6 +130,19 @@ export function removeLaunchContainers(launchId: string): string | undefined {
   if (ids.length === 0) return undefined;
   const removed = dockerSync(["rm", "-f", ...ids]);
   return removed.ok ? undefined : `Could not remove the container for launch ${launchId}: docker rm failed (${removed.stderr || "no error given"})`;
+}
+
+/** Label holding the worktree registry id a launch writes to, so lease operations can find its containers. */
+export const WORKTREE_LABEL = "aos.worktree";
+
+/**
+ * Names of containers still running for a worktree (labelled at launch), or undefined when Docker
+ * state could not be confirmed. Callers deciding whether a lease may be returned or reused must
+ * treat both a non-empty list and undefined as "a writer may still exist".
+ */
+export function survivingWorktreeContainers(worktreeId: string): string[] | undefined {
+  const result = dockerSync(["ps", "--filter", `label=${WORKTREE_LABEL}=${worktreeId}`, "--filter", "status=running", "--format", "{{.Names}}"]);
+  return result.ok ? result.stdout.split("\n").filter(Boolean) : undefined;
 }
 
 /**

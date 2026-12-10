@@ -130,8 +130,8 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
   `docker run` is `HOME`: proxy variables are set empty, because the Docker CLI otherwise injects the proxies
   from its own config file (credentials included) into every container it creates and into `docker inspect`.
   Login containers get no agent keys, but they do forward the agent's proxy variables from `secrets/env`
-  (HTTP_PROXY and friends in its section), so a login behind the same proxy as a session works; that proxy
-  value is then visible in the login container's configuration, like any intentionally configured proxy.
+  (HTTP_PROXY and friends in its section) through the same private env-file handoff, so a login behind the
+  same proxy as a session works without putting the proxy value in the login container's configuration.
   So keys are not in the Mac's process list, `docker inspect`, Docker Desktop or a failed
   `docker run`'s error text, and a leftover container holds none. The container's main process is a watchdog
   on a heartbeat file `aos` touches every few seconds (mounted read-only): on a normal exit or a caught signal

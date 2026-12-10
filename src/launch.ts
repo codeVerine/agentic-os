@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, watch as watchFs, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentSpec } from "./agents.ts";
@@ -28,6 +28,7 @@ import { terminalEnv } from "./hostenv.ts";
 import {
   type AosPaths,
   assertInitialised,
+  assertStateRootOutsideProject,
   gitCommonDir,
   locateProject,
   type ProjectLocation,
@@ -108,9 +109,13 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   let spoolDir: string | undefined;
   let heartbeatChild: ChildProcess | undefined;
   let heartbeatFailures = 0;
+  let startedWatch: ReturnType<typeof watchFs> | undefined;
+  let attachCalled = false;
+  let attachRejected = false;
   let exitCode = 0;
   let failure: unknown;
   try {
+    assertStateRootOutsideProject(paths.root, target.hostRoot);
     // Agents key transcripts, trust and memory by working directory, so every project gets its own container path.
     const sandboxProjectRoot = `${SANDBOX_PROJECTS_DIR}/${target.sandboxName}`;
     await spec.trustProject?.(agentDir, sandboxProjectRoot);
@@ -171,22 +176,57 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     spoolDir = mkdtempSync(join(paths.run, "github-"));
     // The container's watchdog stops it when this heartbeat stops changing, tying its lifetime to
     // this process. A child process writes it, so synchronous Docker calls in this process (which
-    // block the event loop) cannot stall it; the child exits when this process dies.
+    // block the event loop) cannot stall it; its stdin pipe ties its lifetime to this process (EOF
+    // on our death, including SIGKILL). The container starts only after the writer confirms a
+    // first successful touch, so a writer that never works fails the launch here, not mid-session.
     const livenessDir = join(runDir, "liveness");
     mkdirSync(livenessDir);
     const heartbeatFile = join(livenessDir, "alive");
     writeFileSync(heartbeatFile, "");
-    heartbeatChild = spawn(process.execPath, [HEARTBEAT_MODULE, heartbeatFile, String(process.pid)], { stdio: ["ignore", "pipe", "pipe"] });
-    heartbeatChild.stdout?.on("data", (chunk: Buffer) => {
+    const heartbeatProcess = spawn(process.execPath, [HEARTBEAT_MODULE, heartbeatFile], { stdio: ["pipe", "pipe", "pipe"] });
+    heartbeatChild = heartbeatProcess;
+    let heartbeatSettled = false;
+    let heartbeatStderr = "";
+    let resolveHeartbeatReady: (() => void) | undefined;
+    heartbeatProcess.stderr?.on("data", (chunk: Buffer) => {
+      heartbeatStderr = (heartbeatStderr + chunk.toString("utf8")).slice(-500);
+    });
+    heartbeatProcess.stdout?.on("data", (chunk: Buffer) => {
       for (const line of chunk.toString("utf8").split("\n")) {
-        if (!line.startsWith("heartbeat touch failed")) continue;
-        heartbeatFailures++;
-        if (heartbeatFailures === 3) console.error(`aos: ${line}; the container will stop if heartbeat updates do not recover`);
+        if (line === "ready") {
+          heartbeatSettled = true;
+          resolveHeartbeatReady?.();
+        } else if (line.startsWith("heartbeat touch failed")) {
+          heartbeatFailures++;
+          if (heartbeatFailures === 3) console.error(`aos: ${line}; the container will stop if heartbeat updates do not recover`);
+        }
       }
     });
-    heartbeatChild.on("error", (error) => {
-      heartbeatFailures++;
-      if (heartbeatFailures === 3) console.error(`aos: heartbeat writer failed (${error.message}); the container will stop if heartbeat updates do not recover`);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        heartbeatSettled = true;
+        reject(new Error("heartbeat writer did not become ready within 10 seconds"));
+      }, 10_000);
+      const fail = (error: Error): void => {
+        if (heartbeatSettled) return;
+        heartbeatSettled = true;
+        clearTimeout(timer);
+        reject(error);
+      };
+      resolveHeartbeatReady = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      heartbeatProcess.once("error", (error) => {
+        if (heartbeatSettled) console.error(`aos: heartbeat writer failed (${error.message})`);
+        else fail(error);
+      });
+      heartbeatProcess.once("exit", (code, signal) => {
+        const detail = heartbeatStderr.trim().split("\n").at(-1) ?? "";
+        const what = `heartbeat writer exited (${code ?? signal})${detail ? `: ${detail}` : ""}`;
+        if (heartbeatSettled) console.error(`aos: ${what}; the container will stop if the heartbeat does not resume`);
+        else fail(new Error(`${what} before becoming ready`));
+      });
     });
     const sessionEnvDir = join(runDir, "session-env");
     mkdirSync(sessionEnvDir);
@@ -239,7 +279,17 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       session && target.branch
         ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
         : undefined;
-    startContainer({ launchId, name: containerName, image: IMAGE, ids, workdir: sandboxProjectRoot, mounts, tuning });
+    const worktreeId = target.session?.id ?? target.freshLease?.id;
+    startContainer({
+      launchId,
+      name: containerName,
+      image: IMAGE,
+      ids,
+      workdir: sandboxProjectRoot,
+      mounts,
+      tuning,
+      ...(worktreeId === undefined ? {} : { worktreeId }),
+    });
     setGitIdentity(containerName, identity);
     writeEnvFile(
       envFile,
@@ -251,15 +301,38 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         locked: { ...github.env, ...safeDirectoryEnv(safeDirectories) },
       }),
     );
-    exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
-    if (!existsSync(join(sessionEnvDir, ".started"))) {
-      // Docker exec exited without the wrapper ever starting the agent (for example the container
-      // had already stopped): a pre-start failure, not the agent's own exit status.
+    // Latch the started marker as it appears: the file sits in a mount the agent inherits, so
+    // whether it exists at exit proves nothing, but the creation event is delivered before the
+    // agent can run and cannot be un-happened.
+    let agentStarted = false;
+    startedWatch = watchFs(sessionEnvDir, (_event, filename) => {
+      if (filename === ".started") agentStarted = true;
+    });
+    startedWatch.on("error", () => {
+      // A missed watch only loses the latch; the existence check below still applies, and a
+      // missing latch never causes a rollback on its own.
+    });
+    attachCalled = true;
+    try {
+      exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
+    } catch (error) {
+      attachRejected = true;
+      throw error;
+    }
+    if (!agentStarted && existsSync(join(sessionEnvDir, ".started"))) agentStarted = true;
+    if (!agentStarted) {
+      // Ambiguous evidence (a rejected exec, or a started agent that removed the marker): report
+      // it, but do not roll back below. Force-returning on inference could discard uncommitted work.
       throw new AosError(`The agent did not start in its container: docker exec exited ${exitCode} before starting ${spec.command}.`);
     }
   } catch (error) {
     failure = error;
   } finally {
+    try {
+      startedWatch?.close();
+    } catch {
+      // The watch is best-effort.
+    }
     try {
       heartbeatChild?.kill();
     } catch {
@@ -292,12 +365,13 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     }
   }
   if (failure !== undefined) {
-    // Verified pre-start failure (setup threw, docker exec never spawned, or it exited without the
-    // started marker), so a lease taken for this launch is rolled back instead of leaked. A caught
-    // signal during setup exits through the synchronous cleanup handler instead and cannot await
-    // this rollback; its lease record keeps a dead activePid, so existing worktree commands can
-    // prune it.
-    await rollbackFreshWorktree(paths, key, project.root, target);
+    // Roll back only on established pre-start failure: setup threw before attach was called, or
+    // attach rejected because the Docker CLI never spawned. Missing-marker and other ambiguous
+    // evidence never force-return a lease. A caught signal during setup exits through the
+    // synchronous cleanup handler and cannot await this rollback; the retained record (with its
+    // by-then-dead activePid) stays recoverable via resume or worktree rm, though prune still
+    // requires the worktree clean and merged.
+    if (!attachCalled || attachRejected) await rollbackFreshWorktree(paths, key, project.root, target);
     throw failure;
   }
   return exitCode;

@@ -36,7 +36,8 @@ describe("sandboxTuning", () => {
 
   test("accepts a positive whole process limit and rejects the rest", () => {
     assert.equal(sandboxTuning({ AOS_PIDS_LIMIT: "512" }).pidsLimit, 512);
-    for (const bad of ["0", "-1", "1.5", "unlimited", "08"]) assert.throws(() => sandboxTuning({ AOS_PIDS_LIMIT: bad }), AosError, bad);
+    assert.equal(sandboxTuning({ AOS_PIDS_LIMIT: "8" }).pidsLimit, 8);
+    for (const bad of ["0", "-1", "1", "7", "1.5", "unlimited", "08"]) assert.throws(() => sandboxTuning({ AOS_PIDS_LIMIT: bad }), AosError, bad);
   });
 
   test("summarises tuning for doctor", () => {

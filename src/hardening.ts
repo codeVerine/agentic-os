@@ -20,6 +20,12 @@ export interface SandboxTuning {
  */
 export const DEFAULT_PIDS_LIMIT = 4096;
 
+/**
+ * Smallest accepted PID cap: the container's init, watchdog, the watchdog's stat/sleep subprocess,
+ * and the agent itself, with minimal headroom. A smaller cap cannot even start the launch protocol.
+ */
+export const MIN_PIDS_LIMIT = 8;
+
 /** Docker's minimum accepted `--memory` value: smaller caps are rejected by the daemon. */
 export const MIN_MEMORY_BYTES = 6 * 1024 * 1024;
 
@@ -65,7 +71,9 @@ export function sandboxTuning(env: NodeJS.ProcessEnv = process.env): SandboxTuni
   }
   const pids = env.AOS_PIDS_LIMIT?.trim();
   if (pids) {
-    if (!/^[1-9]\d*$/.test(pids)) throw new AosError(`AOS_PIDS_LIMIT must be a positive whole number, got "${env.AOS_PIDS_LIMIT}".`);
+    if (!/^[1-9]\d*$/.test(pids) || Number(pids) < MIN_PIDS_LIMIT) {
+      throw new AosError(`AOS_PIDS_LIMIT must be a whole number of at least ${MIN_PIDS_LIMIT} (init, watchdog, and agent processes), got "${env.AOS_PIDS_LIMIT}".`);
+    }
     tuning.pidsLimit = Number(pids);
   }
   return tuning;

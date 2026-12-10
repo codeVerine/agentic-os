@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { AosError } from "../src/errors.ts";
-import { aosRoot, locateProject, sandboxName, sharedGitDirMount } from "../src/paths.ts";
+import { aosRoot, assertStateRootOutsideProject, locateProject, sandboxName, sharedGitDirMount } from "../src/paths.ts";
 import { commitEmpty, initRepo } from "./helpers.ts";
 
 describe("aosRoot", () => {
@@ -21,6 +21,28 @@ describe("aosRoot", () => {
 
   test("ignores a blank AOS_ROOT", () => {
     assert.equal(aosRoot({ AOS_ROOT: "  " }), join(homedir(), "AgenticOS"));
+  });
+});
+
+describe("assertStateRootOutsideProject", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-stateroot-")));
+  after(() => rmSync(base, { recursive: true, force: true }));
+
+  test("allows a state root outside or beside the checkout", () => {
+    const project = join(base, "project");
+    mkdirSync(project, { recursive: true });
+    assertStateRootOutsideProject(join(base, "state"), project);
+    assertStateRootOutsideProject(join(base, "projectile-state"), project);
+  });
+
+  test("rejects the checkout itself and roots nested inside it, including via symlink", () => {
+    const project = join(base, "proj2");
+    mkdirSync(join(project, "nested"), { recursive: true });
+    assert.throws(() => assertStateRootOutsideProject(project, project), /inside the project checkout/);
+    assert.throws(() => assertStateRootOutsideProject(join(project, "nested", "state"), project), /inside the project checkout/);
+    const link = join(base, "state-link");
+    symlinkSync(join(project, "nested"), link);
+    assert.throws(() => assertStateRootOutsideProject(link, project), /inside the project checkout/);
   });
 });
 

@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
-import { hardeningArgs, newLaunchId, PROXY_ENV_NAMES } from "./container.ts";
+import { hardeningArgs, mountSpec, newLaunchId, PROXY_ENV_NAMES, SESSION_ENV_FILE, SESSION_ENV_MOUNT, writeEnvFile } from "./container.ts";
 import { assertImageMatchesHost, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { sandboxTuning } from "./hardening.ts";
@@ -22,10 +23,18 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
 
   // Only the agent's configured proxy variables join the login environment (never its API keys):
   // hardeningArgs blanks the Docker CLI's own proxies, so a login that needs the user's proxy uses
-  // the one from secrets/env, exactly as a session would.
+  // the one from secrets/env, exactly as a session would. They travel in a private env file the
+  // entrypoint wrapper unlinks before exec'ing the login command, never through docker run
+  // arguments or the container's configuration.
   const selected = selectAgentEnv(spec, readSecretsEnv(paths.secretsEnv));
   const proxyEnv = Object.fromEntries(Object.entries(selected).filter(([name]) => (PROXY_ENV_NAMES as readonly string[]).includes(name)));
-  const containerEnv = { ...terminalEnv(hostEnv), ...spec.configEnv, ...proxyEnv };
+  const containerEnv = { ...terminalEnv(hostEnv), ...spec.configEnv };
+  const envNames = Object.keys(containerEnv).filter((name) => !(PROXY_ENV_NAMES as readonly string[]).includes(name));
+  mkdirSync(paths.run, { recursive: true });
+  const runDir = mkdtempSync(join(paths.run, `login-${spec.name}-`));
+  const sessionEnvDir = join(runDir, "session-env");
+  mkdirSync(sessionEnvDir);
+  writeEnvFile(join(sessionEnvDir, "session.env"), proxyEnv);
   const launchId = newLaunchId();
   const args = [
     "run",
@@ -40,21 +49,34 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
     `${ids.uid}:${ids.gid}`,
     "--workdir",
     SANDBOX_HOME,
-    ...Object.keys(containerEnv).flatMap((key) => ["--env", key]),
+    ...envNames.flatMap((key) => ["--env", key]),
     ...spec.stateMounts.flatMap((mount) => [
       "--mount",
       `type=bind,src=${mount.subdir ? join(agentDir, mount.subdir) : agentDir},dst=${mount.sandboxPath}`,
     ]),
+    "--mount",
+    mountSpec({ hostPath: sessionEnvDir, sandboxPath: SESSION_ENV_MOUNT }),
     "--entrypoint",
-    spec.command,
+    "/bin/sh",
     IMAGE,
+    "-c",
+    `rm -f "$1" && shift && exec "$@"`,
+    "aos",
+    SESSION_ENV_FILE,
+    spec.command,
     ...spec.loginCommand,
     ...(loginArgs.length > 0 ? loginArgs : spec.loginDefaultArgs),
   ];
 
   console.error(`aos: logging in ${spec.name} inside ${IMAGE}; login state is saved in ${agentDir}`);
   if (loginArgs.length === 0) console.error(`aos: ${spec.loginHint}`);
-  const result = spawnSync("docker", args, { stdio: "inherit", env: { ...process.env, ...containerEnv } });
+  const result = ((): ReturnType<typeof spawnSync> => {
+    try {
+      return spawnSync("docker", args, { stdio: "inherit", env: { ...process.env, ...containerEnv } });
+    } finally {
+      rmSync(runDir, { recursive: true, force: true });
+    }
+  })();
   if (result.error) throw new AosError(`docker run failed to start: ${result.error.message}`);
 
   const missing = missingLoginFiles(spec, agentDir);

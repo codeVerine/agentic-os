@@ -59,6 +59,22 @@ process.env.AOS_DOCKER_CMD = writeFakeDocker(base).cmd;
 const hostTreehouseRoot = join(base, "custom-pool");
 process.env.TREEHOUSE_ROOT = hostTreehouseRoot;
 
+// A fake docker answers the surviving-container ps queries lease operations make, without a daemon.
+const fakeDockerBin = join(base, "fakebin");
+mkdirSync(fakeDockerBin, { recursive: true });
+writeFileSync(
+  join(fakeDockerBin, "docker"),
+  `#!/bin/sh
+case "$1" in
+  ps) if [ -n "$FAKE_WORKTREE_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
+    printf '%s' "$FAKE_WORKTREE_PS" ;;
+esac
+exit 0
+`,
+);
+chmodSync(join(fakeDockerBin, "docker"), 0o755);
+process.env.PATH = `${fakeDockerBin}:${process.env.PATH}`;
+
 function treehouseCalls(): string[] {
   return existsSync(treehouseLog) ? readFileSync(treehouseLog, "utf8").trim().split("\n") : [];
 }
@@ -463,6 +479,33 @@ describe("resolveWorktreeTarget", () => {
     assert.notEqual(execFileSync("git", ["-C", r.main, "branch", "--list", target.branch], { encoding: "utf8" }).trim(), "");
   });
 
+  test("rollbackFreshWorktree retains the record while its container still runs", async () => {
+    const { r, target, session } = await leaseSession("rollback-container");
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    const callsBefore = treehouseCalls().length;
+    try {
+      await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(session.gitDir), true);
+    assert.equal(treehouseCalls().slice(callsBefore).some((call) => call.includes(" return ")), false);
+  });
+
+  test("rm refuses while a container from an earlier launch still runs against the worktree", async () => {
+    const r = repo("rm-container");
+    const record = branchWorktree(r, "rm-container-1");
+    await seed(r, record);
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    try {
+      await assert.rejects(worktreeCommand(["rm", record.id], r.main, r.paths), /still running against this worktree/);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+  });
+
   test("rollbackFreshWorktree leaves a claimed (non-fresh) lease untouched", async () => {
     const { r, target, session } = await leaseSession("rollback-claimed");
     const callsBefore = treehouseCalls().length;
@@ -656,6 +699,23 @@ describe("resuming a recorded worktree", () => {
       resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
       /not on its branch/,
     );
+  });
+
+  test("refuses while a container from an earlier launch still runs against the worktree", async () => {
+    const r = repo("verify-container");
+    const record = branchWorktree(r, "verify-container-1");
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
+        /still running against this worktree/,
+      );
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
   });
 
   test("resumes into the recorded worktree at the subdirectory the conversation started in", async () => {

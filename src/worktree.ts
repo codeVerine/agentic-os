@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentName } from "./agents.ts";
 import { AosError } from "./errors.ts";
+import { survivingWorktreeContainers } from "./docker.ts";
 import { checkoutNewBranch, currentBranch, deleteBranch, git, gitOrEmpty } from "./git.ts";
 import { assertGitMetadataMountable, type AosPaths, gitCommonDir, type ProjectLocation, sandboxName } from "./paths.ts";
 import { projectKey, readRegistry, type WorktreeRecord, withRegistryLock } from "./registry.ts";
@@ -166,6 +167,9 @@ async function claimWorktree(paths: AosPaths, key: string, id: string, projectRo
     const entry = status.find((e) => e.path === record.worktreePath);
     if (entry === undefined) throw cannotVerify("treehouse does not list that folder in this project's pool");
     if (entry.lease_id !== record.leaseId) return { records, value: { kind: "ended" } };
+    const survivors = survivingWorktreeContainers(record.id);
+    if (survivors === undefined) throw cannotVerify("Docker state for containers of this worktree could not be confirmed");
+    if (survivors.length > 0) throw cannotVerify(`container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree`);
     const branch = currentBranch(record.worktreePath);
     if (branch !== record.branch) {
       throw cannotVerify(`the folder is not on its branch (${branch === "" ? "a detached HEAD" : branch} is checked out there)`);
@@ -240,6 +244,12 @@ export async function rollbackFreshWorktree(paths: AosPaths, key: string, mainRo
         console.error(`aos: cleanup after a failed launch: registry record ${fresh.id} no longer matches the fresh lease; leaving it alone`);
         return { records, value: undefined };
       }
+      // A container from this launch may still be writing to the worktree (for example the Docker
+      // CLI disconnected during start and removal failed): return nothing until it is confirmed
+      // gone, or unconfirmed. Throwing retains the record for a later retry.
+      const survivors = survivingWorktreeContainers(fresh.id);
+      if (survivors === undefined) throw new Error(`Docker state for containers of worktree ${fresh.id} could not be confirmed`);
+      if (survivors.length > 0) throw new Error(`container(s) ${survivors.join(", ")} from this launch are still running against worktree ${fresh.id}`);
       returnWorktree(record.worktreePath, fresh.leaseId, fresh.poolRoot);
       try {
         removeSessionGitDir(session);
