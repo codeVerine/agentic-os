@@ -43,8 +43,10 @@ mkdirSync(binDir);
 writeFileSync(
   join(binDir, "docker"),
   `#!/bin/sh
+case "$1" in context) printf '%s\t%s' "\${FAKE_DOCKER_CONTEXT_NAME:-}" "\${FAKE_DOCKER_CONTEXT_HOST:-}"; exit 0 ;; esac
 echo "$@" >> "${callLog}"
 [ -n "$FAKE_DOCKER_RECORD_ENV" ] && echo "env:$HTTP_PROXY|$ANTHROPIC_API_KEY" >> "${callLog}"
+[ "$1" = "--context" ] && shift 2
 case "$1" in
   exec) if [ -n "$FAKE_DOCKER_EXEC_SIGNAL" ]; then kill -s "$FAKE_DOCKER_EXEC_SIGNAL" $$; fi
     exit "\${FAKE_DOCKER_EXEC_STATUS:-0}" ;;
@@ -83,6 +85,9 @@ beforeEach(() => {
   delete process.env.FAKE_DOCKER_PS_FAIL;
   delete process.env.FAKE_DOCKER_HANG;
   delete process.env.FAKE_DOCKER_RECORD_ENV;
+  delete process.env.FAKE_DOCKER_CONTEXT_NAME;
+  delete process.env.FAKE_DOCKER_CONTEXT_HOST;
+  delete process.env.DOCKER_CONTEXT;
   delete process.env.FAKE_DOCKER_IMAGE_CONFIG;
   delete process.env.FAKE_DOCKER_RM_FAIL;
   delete process.env.FAKE_DOCKER_EXEC_STATUS;
@@ -140,6 +145,22 @@ describe("survivingWorktreeContainers", () => {
     } finally {
       if (saved === undefined) delete process.env.DOCKER_HOST;
       else process.env.DOCKER_HOST = saved;
+    }
+  });
+
+  test("pins the resolved context for every later docker call", () => {
+    process.env.DOCKER_CONTEXT = "pinned-selection";
+    process.env.FAKE_DOCKER_CONTEXT_NAME = "desktop-linux";
+    process.env.FAKE_DOCKER_CONTEXT_HOST = "unix:///sock";
+    try {
+      process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
+      assert.deepEqual(survivingWorktreeContainers("wt-1", "context desktop-linux (unix:///sock)"), ["aos-claude-old"]);
+      assert.deepEqual(calls(), ["--context desktop-linux ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
+      assert.equal(survivingWorktreeContainers("wt-1", "context other (unix:///sock)"), undefined);
+    } finally {
+      delete process.env.DOCKER_CONTEXT;
+      delete process.env.FAKE_DOCKER_CONTEXT_NAME;
+      delete process.env.FAKE_DOCKER_CONTEXT_HOST;
     }
   });
 

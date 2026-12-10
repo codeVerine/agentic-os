@@ -263,12 +263,14 @@ function removeOne(
   } else if (survivors.length > 0) {
     throw new AosError(`Cannot remove ${record.id}: container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree. Stop them first (docker stop ${survivors.join(" ")}), then remove it again.`);
   }
+  // The live-launcher veto is unconditional, even under --force and even when Docker state is
+  // unknown: a running launcher may be writing right now or still starting its container.
+  const livePid = liveHolderPid(record, status);
+  if (livePid !== undefined) {
+    throw new AosError(`${record.id} is still in use by running aos process ${livePid}. Exit that agent first; --force cannot override a live launcher.`);
+  }
   const ended = leaseEnded(record, status);
   if (!force) {
-    const pid = liveHolderPid(record, status);
-    if (pid !== undefined) {
-      throw new AosError(`${record.id} is still in use by running aos process ${pid}. Exit that agent first, or run with --force.`);
-    }
     if (!ended && existsSync(record.worktreePath) && !isWorktreeClean(record.worktreePath)) {
       throw new AosError(`${record.worktreePath} has uncommitted changes. Commit or discard them, or run with --force.`);
     }

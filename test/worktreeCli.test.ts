@@ -65,7 +65,9 @@ mkdirSync(fakeDockerBin, { recursive: true });
 writeFileSync(
   join(fakeDockerBin, "docker"),
   `#!/bin/sh
+[ "$1" = "--context" ] && shift 2
 case "$1" in
+  context) printf 'fake-context\tunix:///fake.sock' ;;
   ps) if [ -n "$FAKE_WORKTREE_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
     printf '%s' "$FAKE_WORKTREE_PS" ;;
 esac
@@ -263,7 +265,7 @@ function heldByThisProcess(record: WorktreeRecord): void {
 describe("aos worktree rm/prune with a still-running agent", () => {
   after(() => delete process.env.AOS_FAKE_STATUS);
 
-  test("rm refuses a merged, clean worktree whose aos lease holder is alive, unless --force", async () => {
+  test("rm refuses a merged, clean worktree whose aos lease holder is alive, even with --force", async () => {
     const r = repo("rm-live");
     const record = branchWorktree(r, "rm-live-1");
     await seed(r, record);
@@ -272,8 +274,8 @@ describe("aos worktree rm/prune with a still-running agent", () => {
     await assert.rejects(worktreeCommand(["rm", record.id], r.main, r.paths), new RegExp(`still in use by running aos process ${process.pid}`));
     assert.equal(readRegistry(r.paths, r.key).length, 1);
 
-    assert.equal(await worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), 0);
-    assert.equal(readRegistry(r.paths, r.key).length, 0);
+    await assert.rejects(worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), new RegExp(`still in use by running aos process ${process.pid}`));
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
   });
 
   test("prune skips a merged, clean worktree whose aos lease holder is alive", async () => {
@@ -529,6 +531,20 @@ describe("resolveWorktreeTarget", () => {
     assert.equal(readRegistry(r.paths, r.key).length, 1);
   });
 
+  test("rm --force still refuses while the launcher is alive and Docker state is unknown", async () => {
+    const r = repo("rm-force-live");
+    const record = branchWorktree(r, "rm-force-live-1");
+    await seed(r, record);
+    heldByThisProcess(record);
+    process.env.FAKE_WORKTREE_PS_FAIL = "1";
+    try {
+      await assert.rejects(worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), /still in use by running aos process/);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+  });
+
   test("rollbackFreshWorktree leaves a claimed (non-fresh) lease untouched", async () => {
     const { r, target, session } = await leaseSession("rollback-claimed");
     const callsBefore = treehouseCalls().length;
@@ -756,6 +772,17 @@ describe("resuming a recorded worktree", () => {
       delete process.env.FAKE_WORKTREE_PS_FAIL;
     }
     assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+  });
+
+  test("resuming a legacy record persists the Docker endpoint it will launch on", async () => {
+    const r = repo("verify-endpoint");
+    const record = branchWorktree(r, "verify-endpoint-1");
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+
+    await resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent"));
+
+    assert.equal(readRegistry(r.paths, r.key)[0]?.dockerEndpoint, "context fake-context (unix:///fake.sock)");
   });
 
   test("resumes into the recorded worktree at the subdirectory the conversation started in", async () => {

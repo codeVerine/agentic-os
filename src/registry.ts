@@ -34,8 +34,8 @@ export interface WorktreeRecord {
   readonly leaseId: string;
   /** Identity of the Docker daemon that launched this lease's containers (DOCKER_HOST value or
    * context name+host), so later checks can tell whether a surviving container may live on a
-   * different daemon. Absent on records written before it was kept. */
-  readonly dockerEndpoint?: string;
+   * different daemon. Absent on records written before it was kept; upgraded on resume. */
+  dockerEndpoint?: string;
   /** pid of the aos process that last launched an agent here, which may outlive the original lease holder. */
   activePid?: number;
 }

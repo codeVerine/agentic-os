@@ -177,6 +177,9 @@ async function claimWorktree(paths: AosPaths, key: string, id: string, projectRo
     }
     record.lastUsedAt = new Date().toISOString();
     record.activePid = process.pid;
+    // Upgrade a legacy record before the new launch writes to it: from here on, survivor checks
+    // verify against the daemon this launch actually uses (pinned for this process).
+    if (record.dockerEndpoint === undefined) record.dockerEndpoint = dockerEndpointId();
     return { records, value: { kind: "claimed", record } };
   });
 }

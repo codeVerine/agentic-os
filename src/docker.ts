@@ -23,7 +23,7 @@ export function hostIds(): HostIds {
 export function dockerSync(args: readonly string[], timeoutMs: number = 30_000): { ok: boolean; stdout: string; stderr: string } {
   // Bounded so a stalled Docker client cannot block cleanup (or any caller) forever. SIGKILL, not
   // the default SIGTERM: a client that ignores SIGTERM would otherwise still be waited on.
-  const result = spawnSync("docker", args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL" });
+  const result = spawnSync("docker", [...dockerSelection().args, ...args], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL" });
   if (result.error) return { ok: false, stdout: "", stderr: result.error.message };
   return { ok: result.status === 0, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 }
@@ -33,15 +33,49 @@ export function dockerServerVersion(): { version?: string; error?: string } {
   return result.ok ? { version: result.stdout } : { error: result.stderr || "docker version failed" };
 }
 
-export function dockerEndpointId(): string {
-  return dockerEndpoint();
+interface DockerSelection {
+  /** Extra leading docker args pinning the resolved context, empty when DOCKER_HOST selects it. */
+  readonly args: readonly string[];
+  /** Verified identity of the selected daemon, or undefined when it could not be established. */
+  readonly endpoint: string | undefined;
+}
+
+let resolvedSelection: { key: string; selection: DockerSelection } | undefined;
+
+/**
+ * The Docker selection for this process, resolved once and pinned: every dockerSync call passes
+ * the same `--context`, so a context switch in another shell cannot separate the endpoint
+ * recorded with a lease from the daemon a container actually launches on or is later checked
+ * against. Keyed by the DOCKER_HOST/DOCKER_CONTEXT env values so changing them re-resolves.
+ * A failed identity lookup yields endpoint undefined: never a match for a recorded endpoint.
+ */
+function dockerSelection(): DockerSelection {
+  const key = `${process.env.DOCKER_HOST ?? ""}|${process.env.DOCKER_CONTEXT ?? ""}`;
+  if (resolvedSelection?.key === key) return resolvedSelection.selection;
+  let selection: DockerSelection;
+  if (process.env.DOCKER_HOST) {
+    selection = { args: [], endpoint: `DOCKER_HOST=${process.env.DOCKER_HOST}` };
+  } else {
+    const result = spawnSync("docker", ["context", "inspect", "--format", "{{.Name}}\t{{.Endpoints.docker.Host}}"], {
+      encoding: "utf8",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
+    const [name, host] = !result.error && result.status === 0 ? result.stdout.trim().split("\t") : [];
+    selection = name && host ? { args: ["--context", name], endpoint: `context ${name} (${host})` } : { args: [], endpoint: undefined };
+  }
+  resolvedSelection = { key, selection };
+  return selection;
+}
+
+/** Verified identity of this process's pinned Docker daemon, or undefined when unestablished. */
+export function dockerEndpointId(): string | undefined {
+  return dockerSelection().endpoint;
 }
 
 /** Where the docker CLI connects, for diagnostics: DOCKER_HOST or the current context's endpoint. */
 export function dockerEndpoint(): string {
-  if (process.env.DOCKER_HOST) return `DOCKER_HOST=${process.env.DOCKER_HOST}`;
-  const result = dockerSync(["context", "inspect", "--format", "{{.Name}} ({{.Endpoints.docker.Host}})"]);
-  return result.ok ? `context ${result.stdout}` : "default endpoint";
+  return dockerEndpointId() ?? "default endpoint";
 }
 
 const CONTEXT_HASH_LABEL = "aos.context-hash";
@@ -147,7 +181,7 @@ export const WORKTREE_LABEL = "aos.worktree";
  * Records from before endpoints were kept (no expectedEndpoint) query the current daemon.
  */
 export function survivingWorktreeContainers(worktreeId: string, expectedEndpoint?: string): string[] | undefined {
-  if (expectedEndpoint !== undefined && dockerEndpoint() !== expectedEndpoint) return undefined;
+  if (expectedEndpoint !== undefined && dockerEndpointId() !== expectedEndpoint) return undefined;
   const result = dockerSync(["ps", "-a", "--filter", `label=${WORKTREE_LABEL}=${worktreeId}`, "--format", "{{.Names}}"]);
   return result.ok ? result.stdout.split("\n").filter(Boolean) : undefined;
 }
