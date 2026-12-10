@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
 import { hardeningArgs, mountSpec, newLaunchId, PROXY_ENV_NAMES, SESSION_ENV_FILE, SESSION_ENV_MOUNT, writeEnvFile } from "./container.ts";
-import { assertImageMatchesHost, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
+import { assertImageMatchesHost, dockerSelectionArgs, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { sandboxTuning } from "./hardening.ts";
@@ -88,7 +88,7 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
 
     console.error(`aos: logging in ${spec.name} inside ${IMAGE}; login state is saved in ${agentDir}`);
     if (loginArgs.length === 0) console.error(`aos: ${spec.loginHint}`);
-    result = spawnSync("docker", args, { stdio: "inherit", env: { ...process.env, ...containerEnv } });
+    result = spawnSync("docker", [...dockerSelectionArgs(), ...args], { stdio: "inherit", env: { ...process.env, ...containerEnv } });
   } finally {
     try {
       release();

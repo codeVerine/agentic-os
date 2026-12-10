@@ -67,7 +67,8 @@ writeFileSync(
   `#!/bin/sh
 [ "$1" = "--context" ] && shift 2
 case "$1" in
-  context) printf 'fake-context\tunix:///fake.sock' ;;
+  context) if [ -n "$FAKE_WORKTREE_CONTEXT_FAIL" ]; then echo "Error: context unavailable" >&2; exit 1; fi
+    printf 'fake-context\tunix:///fake.sock' ;;
   ps) if [ -n "$FAKE_WORKTREE_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
     printf '%s' "$FAKE_WORKTREE_PS" ;;
 esac
@@ -112,6 +113,7 @@ function branchWorktree(repoInfo: Repo, id: string): WorktreeRecord {
     createdAt: new Date().toISOString(),
     lastUsedAt: new Date().toISOString(),
     leaseId: "fake-lease",
+    dockerEndpoint: "context fake-context (unix:///fake.sock)",
   };
 }
 
@@ -481,6 +483,52 @@ describe("resolveWorktreeTarget", () => {
     assert.notEqual(execFileSync("git", ["-C", r.main, "branch", "--list", target.branch], { encoding: "utf8" }).trim(), "");
   });
 
+  test("a fresh lease is refused when the Docker endpoint identity cannot be established", async () => {
+    const r = repo("endpoint-fail");
+    const getsBefore = treehouseCalls().filter((call) => call.includes(" get ")).length;
+    process.env.DOCKER_CONTEXT = "identity-failcase";
+    process.env.FAKE_WORKTREE_CONTEXT_FAIL = "1";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", [], locateProject(r.main), r.paths, join(base, "endpoint-fail-agent")),
+        /Could not establish the Docker endpoint identity/,
+      );
+    } finally {
+      delete process.env.DOCKER_CONTEXT;
+      delete process.env.FAKE_WORKTREE_CONTEXT_FAIL;
+    }
+    assert.equal(treehouseCalls().filter((call) => call.includes(" get ")).length, getsBefore);
+    assert.deepEqual(readRegistry(r.paths, r.key), []);
+  });
+
+  test("rm of a record with no Docker endpoint is unknown-state: non-force refuses, force removes", async () => {
+    const r = repo("rm-noendpoint");
+    const record = { ...branchWorktree(r, "rm-noendpoint-1") };
+    delete record.dockerEndpoint;
+    await seed(r, record);
+    await assert.rejects(worktreeCommand(["rm", record.id], r.main, r.paths), /could not be confirmed/);
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(await worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), 0);
+    assert.equal(readRegistry(r.paths, r.key).length, 0);
+  });
+
+  test("rollbackFreshWorktree retains the record when its endpoint was never recorded", async () => {
+    const { r, target, session } = await leaseSession("rollback-noendpoint");
+    await withRegistryLock(r.paths, r.key, (records) => ({
+      records: records.map((rec) => {
+        const copy = { ...rec };
+        delete copy.dockerEndpoint;
+        return copy;
+      }),
+      value: undefined,
+    }));
+    const callsBefore = treehouseCalls().length;
+    await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(session.gitDir), true);
+    assert.equal(treehouseCalls().slice(callsBefore).some((call) => call.includes(" return ")), false);
+  });
+
   test("rollbackFreshWorktree retains the record while its container still runs", async () => {
     const { r, target, session } = await leaseSession("rollback-container");
     process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
@@ -772,6 +820,27 @@ describe("resuming a recorded worktree", () => {
       delete process.env.FAKE_WORKTREE_PS_FAIL;
     }
     assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+  });
+
+  test("refuses a legacy record when the Docker identity cannot be established", async () => {
+    const r = repo("verify-endpoint-fail");
+    const record = { ...branchWorktree(r, "verify-endpoint-fail-1") };
+    delete record.dockerEndpoint;
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+    process.env.DOCKER_CONTEXT = "identity-failcase";
+    process.env.FAKE_WORKTREE_CONTEXT_FAIL = "1";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
+        /could not be confirmed/,
+      );
+    } finally {
+      delete process.env.DOCKER_CONTEXT;
+      delete process.env.FAKE_WORKTREE_CONTEXT_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+    assert.equal(readRegistry(r.paths, r.key)[0]?.dockerEndpoint, undefined);
   });
 
   test("resuming a legacy record persists the Docker endpoint it will launch on", async () => {

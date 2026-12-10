@@ -229,7 +229,8 @@ describe("syncSession", () => {
     assert.equal(git(s.slot, "status", "--porcelain"), "");
     assert.equal(git(s.main, "for-each-ref", "refs/aos"), "");
     const call = dockerCalls()[before] ?? [];
-    assert.deepEqual(call.slice(0, 5), ["run", "--rm", "--network", "none", "--cap-drop"]);
+    const runIndex = call.indexOf("run");
+    assert.deepEqual(call.slice(runIndex, runIndex + 5), ["run", "--rm", "--network", "none", "--cap-drop"]);
     assert.ok(call.includes(`${s.session.gitDir}:${s.session.gitDir}:ro`));
     assert.ok(call.includes(`${join(s.commonDir, "objects")}:${join(s.commonDir, "objects")}:ro`));
     // The Docker CLI's own proxies (credentials included) must be suppressed here too.

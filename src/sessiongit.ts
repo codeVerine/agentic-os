@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { PROXY_ENV_NAMES, type Mount } from "./container.ts";
-import { hostIds, IMAGE } from "./docker.ts";
+import { dockerSelectionArgs, hostIds, IMAGE } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { withFileLock } from "./fsutil.ts";
 import { type GitResult, spawnGit, spawnGitAsync } from "./git.ts";
@@ -275,7 +275,7 @@ interface CommandResult {
 
 function runDocker(args: readonly string[], timeoutMs: number): Promise<CommandResult> {
   return new Promise((resolvePromise) => {
-    const child = spawn(DOCKER_CMD, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(DOCKER_CMD, [...dockerSelectionArgs(), ...args], { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");

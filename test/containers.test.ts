@@ -148,7 +148,7 @@ describe("survivingWorktreeContainers", () => {
     }
   });
 
-  test("pins the resolved context for every later docker call", () => {
+  test("pins the resolved context for every later docker call", async () => {
     process.env.DOCKER_CONTEXT = "pinned-selection";
     process.env.FAKE_DOCKER_CONTEXT_NAME = "desktop-linux";
     process.env.FAKE_DOCKER_CONTEXT_HOST = "unix:///sock";
@@ -157,11 +157,18 @@ describe("survivingWorktreeContainers", () => {
       assert.deepEqual(survivingWorktreeContainers("wt-1", "context desktop-linux (unix:///sock)"), ["aos-claude-old"]);
       assert.deepEqual(calls(), ["--context desktop-linux ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
       assert.equal(survivingWorktreeContainers("wt-1", "context other (unix:///sock)"), undefined);
+      await attach(["exec", "-i", "c", "true"]);
+      assert.ok(calls().includes("--context desktop-linux exec -i c true"), calls().join("\n"));
     } finally {
       delete process.env.DOCKER_CONTEXT;
       delete process.env.FAKE_DOCKER_CONTEXT_NAME;
       delete process.env.FAKE_DOCKER_CONTEXT_HOST;
     }
+  });
+
+  test("a missing expected endpoint is unknown without querying", () => {
+    assert.equal(survivingWorktreeContainers("wt-1", undefined), undefined);
+    assert.deepEqual(calls(), []);
   });
 
   test("dockerSync kills a client that ignores SIGTERM at its timeout", () => {

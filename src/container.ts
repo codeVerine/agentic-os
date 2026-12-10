@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { dockerSync, type HostIds, LAUNCH_LABEL, SANDBOX_HOME, WORKTREE_LABEL } from "./docker.ts";
+import { dockerSelectionArgs, dockerSync, type HostIds, LAUNCH_LABEL, SANDBOX_HOME, WORKTREE_LABEL } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import type { SandboxTuning } from "./hardening.ts";
 
@@ -240,7 +240,7 @@ export function setGitIdentity(name: string, identity: { readonly name: string; 
 /** Runs `docker exec` attached to this terminal and resolves with its exit code. */
 export function attach(args: readonly string[]): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", args, { stdio: "inherit" });
+    const child = spawn("docker", [...dockerSelectionArgs(), ...args], { stdio: "inherit" });
     child.on("error", (error) => reject(new AosError(`docker exec failed to start: ${error.message}`)));
     child.on("close", (code, signal) => resolve(exitCodeOf(code, signal)));
   });

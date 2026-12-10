@@ -68,6 +68,11 @@ function dockerSelection(): DockerSelection {
   return selection;
 }
 
+/** The pinned selection's leading docker args, for subprocesses that spawn docker directly. */
+export function dockerSelectionArgs(): readonly string[] {
+  return dockerSelection().args;
+}
+
 /** Verified identity of this process's pinned Docker daemon, or undefined when unestablished. */
 export function dockerEndpointId(): string | undefined {
   return dockerSelection().endpoint;
@@ -134,6 +139,7 @@ export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
   const result = spawnSync(
     "docker",
     [
+      ...dockerSelection().args,
       "build",
       "--build-arg",
       `AGENT_UID=${ids.uid}`,
@@ -176,12 +182,13 @@ export const WORKTREE_LABEL = "aos.worktree";
 /**
  * Names of containers belonging to a worktree (labelled at launch), in any state: a paused or
  * stopped-but-present container can still resume writing, so existence alone blocks reuse.
- * Returns undefined when the state is unknown: Docker could not be queried, or the recorded
- * launching endpoint no longer matches the current one (the container may live on that daemon).
- * Records from before endpoints were kept (no expectedEndpoint) query the current daemon.
+ * Returns undefined when the state is unknown: Docker could not be queried, the recorded
+ * launching endpoint no longer matches the current one (the container may live on that
+ * daemon), or no endpoint was ever recorded for the lease (a missing endpoint never
+ * falls back to trusting the current daemon's empty result).
  */
 export function survivingWorktreeContainers(worktreeId: string, expectedEndpoint?: string): string[] | undefined {
-  if (expectedEndpoint !== undefined && dockerEndpointId() !== expectedEndpoint) return undefined;
+  if (expectedEndpoint === undefined || dockerEndpointId() !== expectedEndpoint) return undefined;
   const result = dockerSync(["ps", "-a", "--filter", `label=${WORKTREE_LABEL}=${worktreeId}`, "--format", "{{.Names}}"]);
   return result.ok ? result.stdout.split("\n").filter(Boolean) : undefined;
 }

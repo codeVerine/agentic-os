@@ -98,6 +98,11 @@ export async function resolveWorktreeTarget(
     } else if (!explicitId) console.error(`aos: no existing ${agentName} worktree found for this project yet; leasing a new one.`);
   }
 
+  if (dockerEndpointId() === undefined) {
+    throw new AosError(
+      "Could not establish the Docker endpoint identity (docker context inspect failed), so aos cannot record which daemon this worktree's containers will run on. Fix the Docker CLI/context configuration and retry.",
+    );
+  }
   const holder = `aos-${process.pid}`;
   mkdirSync(paths.treehouse, { recursive: true });
   const lease = leaseWorktree(project.root, holder, paths.treehouse);
@@ -168,6 +173,15 @@ async function claimWorktree(paths: AosPaths, key: string, id: string, projectRo
     const entry = status.find((e) => e.path === record.worktreePath);
     if (entry === undefined) throw cannotVerify("treehouse does not list that folder in this project's pool");
     if (entry.lease_id !== record.leaseId) return { records, value: { kind: "ended" } };
+    // Upgrade a legacy record before checking or launching on it: resolve the identity this
+    // process will actually use (pinned) and persist it, or refuse as unknown.
+    if (record.dockerEndpoint === undefined) {
+      const resolvedEndpoint = dockerEndpointId();
+      if (resolvedEndpoint === undefined) {
+        throw cannotVerify("Docker state for containers of this worktree could not be confirmed (no endpoint was recorded with the lease and the current Docker identity could not be established)");
+      }
+      record.dockerEndpoint = resolvedEndpoint;
+    }
     const survivors = survivingWorktreeContainers(record.id, record.dockerEndpoint);
     if (survivors === undefined) throw cannotVerify("Docker state for containers of this worktree could not be confirmed (the Docker endpoint recorded with the lease is changed or unreachable)");
     if (survivors.length > 0) throw cannotVerify(`container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree`);
@@ -177,9 +191,6 @@ async function claimWorktree(paths: AosPaths, key: string, id: string, projectRo
     }
     record.lastUsedAt = new Date().toISOString();
     record.activePid = process.pid;
-    // Upgrade a legacy record before the new launch writes to it: from here on, survivor checks
-    // verify against the daemon this launch actually uses (pinned for this process).
-    if (record.dockerEndpoint === undefined) record.dockerEndpoint = dockerEndpointId();
     return { records, value: { kind: "claimed", record } };
   });
 }
