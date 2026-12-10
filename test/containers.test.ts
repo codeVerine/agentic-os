@@ -121,16 +121,30 @@ describe("removeLaunchContainers", () => {
 
 describe("survivingWorktreeContainers", () => {
   test("lists running containers labelled with the worktree id", () => {
-    process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
-    assert.deepEqual(survivingWorktreeContainers("wt-1"), ["aos-claude-old"]);
-    assert.deepEqual(calls(), ["ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
+    const saved = process.env.DOCKER_HOST;
+    process.env.DOCKER_HOST = "unix:///current.sock";
+    try {
+      process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
+      assert.deepEqual(survivingWorktreeContainers("wt-1", "DOCKER_HOST=unix:///current.sock"), ["aos-claude-old"]);
+      assert.deepEqual(calls(), ["ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
+    } finally {
+      if (saved === undefined) delete process.env.DOCKER_HOST;
+      else process.env.DOCKER_HOST = saved;
+    }
   });
 
   test("empty when none survive, undefined when Docker state is unknown", () => {
-    process.env.FAKE_DOCKER_PS = "";
-    assert.deepEqual(survivingWorktreeContainers("wt-1"), []);
-    process.env.FAKE_DOCKER_PS_FAIL = "1";
-    assert.equal(survivingWorktreeContainers("wt-1"), undefined);
+    const saved = process.env.DOCKER_HOST;
+    process.env.DOCKER_HOST = "unix:///current.sock";
+    try {
+      process.env.FAKE_DOCKER_PS = "";
+      assert.deepEqual(survivingWorktreeContainers("wt-1", "DOCKER_HOST=unix:///current.sock"), []);
+      process.env.FAKE_DOCKER_PS_FAIL = "1";
+      assert.equal(survivingWorktreeContainers("wt-1", "DOCKER_HOST=unix:///current.sock"), undefined);
+    } finally {
+      if (saved === undefined) delete process.env.DOCKER_HOST;
+      else process.env.DOCKER_HOST = saved;
+    }
   });
 
   test("a mismatched recorded endpoint is unknown and never queries, a matching one does", () => {
