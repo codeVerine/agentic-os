@@ -204,7 +204,7 @@ async function pruneWorktrees(cwd: string, paths: AosPaths): Promise<number> {
 
 function pruneOne(paths: AosPaths, key: string, mainRoot: string, record: WorktreeRecord): PruneOutcome {
   if (!existsSync(record.worktreePath)) {
-    if (survivingWorktreeContainers(record.id)?.length !== 0) {
+    if (survivingWorktreeContainers(record.id, record.dockerEndpoint)?.length !== 0) {
       console.log(`aos: ${record.id} (${record.branch}) is gone from disk but its container state is unconfirmed or still running; skipping it.`);
       return "kept";
     }
@@ -246,12 +246,21 @@ function removeOne(
 ): void {
   // A surviving container from an earlier launch still has this worktree mounted read-write:
   // returning the lease (or dropping the record) could hand the folder to another session under
-  // it. Applies even with --force; stop the container first. Unknown Docker state also blocks.
-  const survivors = survivingWorktreeContainers(record.id);
+  // it. Confirmed survivors block even --force (stop them first). Unknown Docker state also
+  // blocks, except under --force, which is the explicit recovery path when the original daemon
+  // endpoint is gone: the operator accepts that a survivor on another daemon could still write.
+  const survivors = survivingWorktreeContainers(record.id, record.dockerEndpoint);
   if (survivors === undefined) {
-    throw new AosError(`Cannot remove ${record.id}: Docker state for its containers could not be confirmed, so aos cannot tell whether an earlier container still has ${record.worktreePath} mounted.`);
-  }
-  if (survivors.length > 0) {
+    if (!force) {
+      throw new AosError(
+        `Cannot remove ${record.id}: Docker state for its containers could not be confirmed (the Docker endpoint recorded with the lease is changed or unreachable). ` +
+          `Restore that endpoint, stop any surviving container there, and retry; or run "aos worktree rm ${record.id} --force" to discard the lease without that confirmation, accepting that a surviving container could still write to ${record.worktreePath}.`,
+      );
+    }
+    console.error(
+      `aos: WARNING: Docker state for ${record.id} could not be confirmed; removing it anyway because --force was given. If a container from this lease is still alive on another daemon, it may still write to ${record.worktreePath}.`,
+    );
+  } else if (survivors.length > 0) {
     throw new AosError(`Cannot remove ${record.id}: container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree. Stop them first (docker stop ${survivors.join(" ")}), then remove it again.`);
   }
   const ended = leaseEnded(record, status);

@@ -506,6 +506,29 @@ describe("resolveWorktreeTarget", () => {
     assert.equal(readRegistry(r.paths, r.key).length, 1);
   });
 
+  test("rm --force discards the lease when Docker state is unknown, but not while a container survives", async () => {
+    const r = repo("rm-force-docker");
+    const record = branchWorktree(r, "rm-force-docker-1");
+    await seed(r, record);
+    process.env.FAKE_WORKTREE_PS_FAIL = "1";
+    try {
+      assert.equal(await worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), 0);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 0);
+
+    const record2 = branchWorktree(r, "rm-force-docker-2");
+    await seed(r, record2);
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    try {
+      await assert.rejects(worktreeCommand(["rm", record2.id, "--force"], r.main, r.paths), /still running against this worktree/);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+  });
+
   test("rollbackFreshWorktree leaves a claimed (non-fresh) lease untouched", async () => {
     const { r, target, session } = await leaseSession("rollback-claimed");
     const callsBefore = treehouseCalls().length;
@@ -714,6 +737,23 @@ describe("resuming a recorded worktree", () => {
       );
     } finally {
       delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+  });
+
+  test("refuses when Docker state for an earlier container cannot be confirmed", async () => {
+    const r = repo("verify-docker-unknown");
+    const record = branchWorktree(r, "verify-docker-unknown-1");
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+    process.env.FAKE_WORKTREE_PS_FAIL = "1";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
+        /could not be confirmed/,
+      );
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS_FAIL;
     }
     assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
   });

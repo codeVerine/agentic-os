@@ -74,25 +74,38 @@ export function assertInitialised(paths: AosPaths): void {
 }
 
 /**
- * Refuses a state root inside the project checkout: a session mounts that checkout read-write, so
- * a nested state root (AOS_ROOT under the project) would expose secrets and the private run
- * directories to the agent and defeat their dedicated mounts. Paths are canonicalized so a
- * symlinked spelling of the same directory is still caught.
+ * Refuses private state paths inside a project mount (the checkout, a linked worktree's shared
+ * Git directory) that a session mounts read-write: a nested state root (AOS_ROOT under the
+ * project), or a private child such as secrets/run/gitdirs symlinked into the project, would be
+ * exposed through that mount and defeat the dedicated private mounts. Every path is canonicalized
+ * through its existing ancestors, so symlinked spellings of the same directory are still caught.
  */
-export function assertStateRootOutsideProject(stateRoot: string, projectRoot: string): void {
+export function assertStateOutsideProjectMounts(statePaths: readonly string[], mountRoots: readonly string[]): void {
   const canonical = (path: string): string => {
-    try {
-      return realpathSync(path);
-    } catch {
-      return resolve(path);
+    const absolute = resolve(path);
+    const missing: string[] = [];
+    let current = absolute;
+    for (;;) {
+      try {
+        return join(realpathSync(current), ...missing.reverse());
+      } catch {
+        const parent = dirname(current);
+        if (parent === current) return absolute;
+        missing.push(basename(current));
+        current = parent;
+      }
     }
   };
-  const root = canonical(stateRoot);
-  const project = canonical(projectRoot);
-  if (root === project || root.startsWith(project + sep)) {
-    throw new AosError(
-      `The aos state root ${stateRoot} is inside the project checkout ${projectRoot}, which a session mounts read-write: the agent could reach the state root (including secrets) through that mount. Point the state root (AOS_ROOT) outside the project checkout.`,
-    );
+  const roots = mountRoots.map(canonical);
+  for (const statePath of statePaths) {
+    const resolved = canonical(statePath);
+    for (const root of roots) {
+      if (resolved === root || resolved.startsWith(root + sep)) {
+        throw new AosError(
+          `The aos state path ${statePath} is inside a project checkout or mounted Git directory (${root}) that a session mounts read-write: the agent could reach it through that mount, including secrets. Point the state root (AOS_ROOT) and its directories outside the project mounts.`,
+        );
+      }
+    }
   }
 }
 

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentName } from "./agents.ts";
 import { AosError } from "./errors.ts";
-import { survivingWorktreeContainers } from "./docker.ts";
+import { dockerEndpointId, survivingWorktreeContainers } from "./docker.ts";
 import { checkoutNewBranch, currentBranch, deleteBranch, git, gitOrEmpty } from "./git.ts";
 import { assertGitMetadataMountable, type AosPaths, gitCommonDir, type ProjectLocation, sandboxName } from "./paths.ts";
 import { projectKey, readRegistry, type WorktreeRecord, withRegistryLock } from "./registry.ts";
@@ -123,6 +123,7 @@ export async function resolveWorktreeTarget(
       createdAt: new Date().toISOString(),
       lastUsedAt: new Date().toISOString(),
       leaseId: lease.leaseId,
+      dockerEndpoint: dockerEndpointId(),
       activePid: process.pid,
     };
     await withRegistryLock(paths, key, (records) => ({ records: [...records, record], value: undefined }));
@@ -167,8 +168,8 @@ async function claimWorktree(paths: AosPaths, key: string, id: string, projectRo
     const entry = status.find((e) => e.path === record.worktreePath);
     if (entry === undefined) throw cannotVerify("treehouse does not list that folder in this project's pool");
     if (entry.lease_id !== record.leaseId) return { records, value: { kind: "ended" } };
-    const survivors = survivingWorktreeContainers(record.id);
-    if (survivors === undefined) throw cannotVerify("Docker state for containers of this worktree could not be confirmed");
+    const survivors = survivingWorktreeContainers(record.id, record.dockerEndpoint);
+    if (survivors === undefined) throw cannotVerify("Docker state for containers of this worktree could not be confirmed (the Docker endpoint recorded with the lease is changed or unreachable)");
     if (survivors.length > 0) throw cannotVerify(`container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree`);
     const branch = currentBranch(record.worktreePath);
     if (branch !== record.branch) {
@@ -247,8 +248,8 @@ export async function rollbackFreshWorktree(paths: AosPaths, key: string, mainRo
       // A container from this launch may still be writing to the worktree (for example the Docker
       // CLI disconnected during start and removal failed): return nothing until it is confirmed
       // gone, or unconfirmed. Throwing retains the record for a later retry.
-      const survivors = survivingWorktreeContainers(fresh.id);
-      if (survivors === undefined) throw new Error(`Docker state for containers of worktree ${fresh.id} could not be confirmed`);
+      const survivors = survivingWorktreeContainers(fresh.id, record.dockerEndpoint);
+      if (survivors === undefined) throw new Error(`Docker state for containers of worktree ${fresh.id} could not be confirmed (endpoint changed or unreachable); lease retained`);
       if (survivors.length > 0) throw new Error(`container(s) ${survivors.join(", ")} from this launch are still running against worktree ${fresh.id}`);
       returnWorktree(record.worktreePath, fresh.leaseId, fresh.poolRoot);
       try {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +26,7 @@ import {
   writeEnvFile,
 } from "../src/container.ts";
 import { contextHash, dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
-import { loginAgent } from "../src/login.ts";
+import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
 import { AGENT_SPECS } from "../src/agents.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
@@ -118,7 +118,7 @@ describe("survivingWorktreeContainers", () => {
   test("lists running containers labelled with the worktree id", () => {
     process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
     assert.deepEqual(survivingWorktreeContainers("wt-1"), ["aos-claude-old"]);
-    assert.deepEqual(calls(), ["ps --filter label=aos.worktree=wt-1 --filter status=running --format {{.Names}}"]);
+    assert.deepEqual(calls(), ["ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
   });
 
   test("empty when none survive, undefined when Docker state is unknown", () => {
@@ -126,6 +126,21 @@ describe("survivingWorktreeContainers", () => {
     assert.deepEqual(survivingWorktreeContainers("wt-1"), []);
     process.env.FAKE_DOCKER_PS_FAIL = "1";
     assert.equal(survivingWorktreeContainers("wt-1"), undefined);
+  });
+
+  test("a mismatched recorded endpoint is unknown and never queries, a matching one does", () => {
+    const saved = process.env.DOCKER_HOST;
+    process.env.DOCKER_HOST = "unix:///current.sock";
+    try {
+      assert.equal(survivingWorktreeContainers("wt-1", "unix:///other.sock"), undefined);
+      assert.deepEqual(calls(), []);
+      process.env.FAKE_DOCKER_PS = "aos-claude-old\n";
+      assert.deepEqual(survivingWorktreeContainers("wt-1", "unix:///current.sock"), ["aos-claude-old"]);
+      assert.deepEqual(calls(), ["ps -a --filter label=aos.worktree=wt-1 --format {{.Names}}"]);
+    } finally {
+      if (saved === undefined) delete process.env.DOCKER_HOST;
+      else process.env.DOCKER_HOST = saved;
+    }
   });
 
   test("dockerSync kills a client that ignores SIGTERM at its timeout", () => {
@@ -296,6 +311,36 @@ describe("runArgs", () => {
       if (running()) child.kill();
     }
   });
+
+  test(
+    "watchdog recovers when stat fails transiently, then expires by the stale bound",
+    { skip: process.platform === "linux" ? false : "needs GNU stat (Linux)" },
+    async () => {
+      const dir = join(base, "watchdog-recover");
+      const fakeBin = join(dir, "bin");
+      mkdirSync(fakeBin, { recursive: true });
+      const countFile = join(dir, "stat-count");
+      writeFileSync(countFile, "0");
+      writeFileSync(
+        join(fakeBin, "stat"),
+        `#!/bin/sh\nc=$(cat "$STAT_COUNT_FILE" 2>/dev/null || echo 0); c=$((c+1)); printf '%s' "$c" > "$STAT_COUNT_FILE"; if [ "$c" -le 2 ]; then exit 1; fi; exec /usr/bin/stat "$@"\n`,
+      );
+      chmodSync(join(fakeBin, "stat"), 0o755);
+      const file = join(dir, "alive");
+      writeFileSync(file, "");
+      const child = spawn("sh", ["-c", watchdogScript(file, 2, 1)], { stdio: "ignore", env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, STAT_COUNT_FILE: countFile } });
+      const running = (): boolean => child.exitCode === null && child.signalCode === null;
+      const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+      try {
+        await wait(2_500);
+        assert.equal(running(), true);
+        for (let i = 0; i < 40 && running(); i++) await wait(200);
+        assert.equal(running(), false);
+      } finally {
+        if (running()) child.kill();
+      }
+    },
+  );
 
 describe("mountSpec", () => {
   test("quotes fields holding a comma or quote as one CSV field", () => {
@@ -672,6 +717,20 @@ describe("real Docker exec process", () => {
   );
 });
 
+describe("login loader script", () => {
+  test("loads values as data, unlinks the file, then execs", () => {
+    const dir = join(base, "login-loader");
+    mkdirSync(dir, { recursive: true });
+    const envPath = join(dir, "session.env");
+    writeFileSync(envPath, "HTTPS_PROXY=http://user:s3cr3t@proxy.invalid:8080\nSPACED=a b c\nEMPTY=\nNOEQUALS-LINE\n");
+    const marker = join(dir, "marker");
+    const result = spawnSync("sh", ["-c", LOGIN_LOADER_SCRIPT, "aos", envPath, "sh", "-c", `printf '%s|%s|%s' "$HTTPS_PROXY" "$SPACED" "$EMPTY" > "${marker}"`], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(marker, "utf8"), "http://user:s3cr3t@proxy.invalid:8080|a b c|");
+    assert.equal(existsSync(envPath), false);
+  });
+});
+
 describe("login proxy forwarding", () => {
   test("login proxy reaches the process only via the private env file, never keys or container config", () => {
     const paths = aosPaths(join(base, "login-root"));
@@ -691,6 +750,21 @@ describe("login proxy forwarding", () => {
     assert.match(log, /--entrypoint \/bin\/sh/);
     assert.match(log, /rm -f/);
     assert.equal(/--env HTTP_PROXY(\s|$)/.test(log), false);
+    assert.match(log, /read -r line/);
+  });
+
+  test("invalid tuning fails before staging the proxy file", () => {
+    const paths = aosPaths(join(base, "login-tuning-root"));
+    mkdirSync(paths.secrets, { recursive: true });
+    writeFileSync(paths.secretsEnv, "[claude]\nHTTP_PROXY=http://proxy.example:8080\n", { mode: 0o600 });
+    process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
+      User: `${hostIds().uid}:${hostIds().gid}`,
+      Labels: { "aos.context-hash": contextHash() },
+    });
+    const spec = AGENT_SPECS.find((s) => s.name === "claude");
+    assert.ok(spec);
+    assert.throws(() => loginAgent(spec, [], paths, { AOS_PIDS_LIMIT: "1" }), /at least 8/);
+    assert.equal(existsSync(paths.run), false);
   });
 });
 
@@ -711,5 +785,12 @@ describe("launch tuning validation", () => {
     assert.equal(existsSync(treehouseLog), false);
     assert.deepEqual(readRegistry(paths, projectKey(repo)), []);
     assert.equal(spawnSync("git", ["-C", repo, "branch", "--list", "aos/*"], { encoding: "utf8" }).stdout.trim(), "");
+  });
+
+  test("splitLines carries partial lines across chunks", async () => {
+    const { splitLines } = await import("../src/launch.ts");
+    assert.deepEqual(splitLines("", "rea"), { lines: [], rest: "rea" });
+    assert.deepEqual(splitLines("rea", "dy\nhea"), { lines: ["ready"], rest: "hea" });
+    assert.deepEqual(splitLines("hea", "rtbeat touch failed: x\nready\n"), { lines: ["heartbeat touch failed: x", "ready"], rest: "" });
   });
 });

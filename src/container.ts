@@ -79,7 +79,7 @@ export const LIVENESS_STALE_SECONDS = 30;
  * and only aos touches it, so nothing in the container can keep it fresh.
  */
 export function watchdogScript(file: string = LIVENESS_FILE, staleSeconds: number = LIVENESS_STALE_SECONDS, intervalSeconds: number = 5): string {
-  return `f=${file}; last=; idle=0; while [ -f "$f" ]; do m=$(stat -c %Y "$f" 2>/dev/null) || m=__stat_failed__; if [ "$m" != "__stat_failed__" ] && [ "$m" != "$last" ]; then last=$m; idle=0; fi; [ $idle -le ${staleSeconds} ] || break; sleep ${intervalSeconds}; idle=$((idle + ${intervalSeconds})); done`;
+  return `f=${file}; last=; idle=0; while :; do m=$(stat -c %Y "$f" 2>/dev/null) || m=__stat_failed__; if [ "$m" != "__stat_failed__" ] && [ "$m" != "$last" ]; then last=$m; idle=0; fi; [ $idle -le ${staleSeconds} ] || break; sleep ${intervalSeconds}; idle=$((idle + ${intervalSeconds})); done`;
 }
 
 /** Container path of the directory holding only the session env file, mounted read-write so the exec wrapper can unlink it. */
@@ -148,9 +148,9 @@ export function execArgs(name: string, envFile: string, argv: readonly string[],
  * The agent's `docker exec` argv: a wrapper that unlinks the session env file (already loaded into this
  * process's environment by Docker), changes into the workdir, runs any launch preparation, touches the
  * `.started` marker, and only then exec's the agent, so the plaintext keys exist on disk for seconds,
- * not the whole session, and the marker means preparation finished. The host latches the marker via a
- * directory watch while the agent runs: the marker file itself sits in a mount the agent inherits, so
- * its later absence proves nothing. `launchPrefix` is the optional `fetch && setup &&` chain.
+ * not the whole session, and the marker means preparation finished. The host treats the marker as
+ * diagnostic evidence only: it sits in a mount the agent inherits, so its absence at exit establishes
+ * nothing. `launchPrefix` is the optional `fetch && setup &&` chain.
  */
 export function agentExecArgv(workdir: string, launchPrefix: string, command: string, args: readonly string[]): string[] {
   return [

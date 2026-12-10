@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, watch as watchFs, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentSpec } from "./agents.ts";
@@ -28,7 +28,7 @@ import { terminalEnv } from "./hostenv.ts";
 import {
   type AosPaths,
   assertInitialised,
-  assertStateRootOutsideProject,
+  assertStateOutsideProjectMounts,
   gitCommonDir,
   locateProject,
   type ProjectLocation,
@@ -56,6 +56,12 @@ const HEARTBEAT_MODULE =
   [new URL("./heartbeat.ts", import.meta.url), new URL("./heartbeat.js", import.meta.url)]
     .map((url) => fileURLToPath(url))
     .find((path) => existsSync(path)) ?? fileURLToPath(new URL("./heartbeat.js", import.meta.url));
+
+/** Splits streamed text into complete lines, carrying a trailing partial line to the next chunk. */
+export function splitLines(buffer: string, chunk: string): { lines: string[]; rest: string } {
+  const parts = (buffer + chunk).split("\n");
+  return { lines: parts.slice(0, -1), rest: parts.at(-1) ?? "" };
+}
 
 export interface LaunchOptions {
   readonly paths: AosPaths;
@@ -109,13 +115,12 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   let spoolDir: string | undefined;
   let heartbeatChild: ChildProcess | undefined;
   let heartbeatFailures = 0;
-  let startedWatch: ReturnType<typeof watchFs> | undefined;
+  let heartbeatExpectedExit = false;
   let attachCalled = false;
   let attachRejected = false;
   let exitCode = 0;
   let failure: unknown;
   try {
-    assertStateRootOutsideProject(paths.root, target.hostRoot);
     // Agents key transcripts, trust and memory by working directory, so every project gets its own container path.
     const sandboxProjectRoot = `${SANDBOX_PROJECTS_DIR}/${target.sandboxName}`;
     await spec.trustProject?.(agentDir, sandboxProjectRoot);
@@ -129,6 +134,10 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     }
     // A worktree session mounts its own git directory instead of the shared one, so that is what git must trust.
     const sharedGitDir = sharedGitDirMount(target.hostRoot);
+    assertStateOutsideProjectMounts([paths.root, paths.secrets, paths.run, paths.gitdirs], [
+      target.hostRoot,
+      ...(sharedGitDir === undefined ? [] : [sharedGitDir]),
+    ]);
     const safeDirectories = session
       ? [sandboxProjectRoot, session.gitDir]
       : sharedGitDir === undefined
@@ -191,8 +200,11 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     heartbeatProcess.stderr?.on("data", (chunk: Buffer) => {
       heartbeatStderr = (heartbeatStderr + chunk.toString("utf8")).slice(-500);
     });
+    let heartbeatBuffer = "";
     heartbeatProcess.stdout?.on("data", (chunk: Buffer) => {
-      for (const line of chunk.toString("utf8").split("\n")) {
+      const { lines, rest } = splitLines(heartbeatBuffer, chunk.toString("utf8"));
+      heartbeatBuffer = rest;
+      for (const line of lines) {
         if (line === "ready") {
           heartbeatSettled = true;
           resolveHeartbeatReady?.();
@@ -218,14 +230,16 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         resolve();
       };
       heartbeatProcess.once("error", (error) => {
-        if (heartbeatSettled) console.error(`aos: heartbeat writer failed (${error.message})`);
-        else fail(error);
+        if (heartbeatSettled) {
+          if (!heartbeatExpectedExit) console.error(`aos: heartbeat writer failed (${error.message})`);
+        } else fail(error);
       });
       heartbeatProcess.once("exit", (code, signal) => {
         const detail = heartbeatStderr.trim().split("\n").at(-1) ?? "";
         const what = `heartbeat writer exited (${code ?? signal})${detail ? `: ${detail}` : ""}`;
-        if (heartbeatSettled) console.error(`aos: ${what}; the container will stop if the heartbeat does not resume`);
-        else fail(new Error(`${what} before becoming ready`));
+        if (heartbeatSettled) {
+          if (!heartbeatExpectedExit) console.error(`aos: ${what}; the container will stop if the heartbeat does not resume`);
+        } else fail(new Error(`${what} before becoming ready`));
       });
     });
     const sessionEnvDir = join(runDir, "session-env");
@@ -301,17 +315,6 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         locked: { ...github.env, ...safeDirectoryEnv(safeDirectories) },
       }),
     );
-    // Latch the started marker as it appears: the file sits in a mount the agent inherits, so
-    // whether it exists at exit proves nothing, but the creation event is delivered before the
-    // agent can run and cannot be un-happened.
-    let agentStarted = false;
-    startedWatch = watchFs(sessionEnvDir, (_event, filename) => {
-      if (filename === ".started") agentStarted = true;
-    });
-    startedWatch.on("error", () => {
-      // A missed watch only loses the latch; the existence check below still applies, and a
-      // missing latch never causes a rollback on its own.
-    });
     attachCalled = true;
     try {
       exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
@@ -319,20 +322,16 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       attachRejected = true;
       throw error;
     }
-    if (!agentStarted && existsSync(join(sessionEnvDir, ".started"))) agentStarted = true;
-    if (!agentStarted) {
-      // Ambiguous evidence (a rejected exec, or a started agent that removed the marker): report
-      // it, but do not roll back below. Force-returning on inference could discard uncommitted work.
-      throw new AosError(`The agent did not start in its container: docker exec exited ${exitCode} before starting ${spec.command}.`);
+    if (!existsSync(join(sessionEnvDir, ".started"))) {
+      // Diagnostic only: the marker sits in a mount the agent inherits, so its absence at exit
+      // cannot establish that the agent never ran. The exit status is returned unchanged and
+      // the rollback below never keys off this.
+      console.error(`aos: docker exec exited ${exitCode} and no started marker was observed; if the agent ran, it may have removed the marker.`);
     }
   } catch (error) {
     failure = error;
   } finally {
-    try {
-      startedWatch?.close();
-    } catch {
-      // The watch is best-effort.
-    }
+    heartbeatExpectedExit = true;
     try {
       heartbeatChild?.kill();
     } catch {

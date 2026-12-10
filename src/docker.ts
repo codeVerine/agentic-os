@@ -33,6 +33,10 @@ export function dockerServerVersion(): { version?: string; error?: string } {
   return result.ok ? { version: result.stdout } : { error: result.stderr || "docker version failed" };
 }
 
+export function dockerEndpointId(): string {
+  return dockerEndpoint();
+}
+
 /** Where the docker CLI connects, for diagnostics: DOCKER_HOST or the current context's endpoint. */
 export function dockerEndpoint(): string {
   if (process.env.DOCKER_HOST) return `DOCKER_HOST=${process.env.DOCKER_HOST}`;
@@ -136,12 +140,15 @@ export function removeLaunchContainers(launchId: string): string | undefined {
 export const WORKTREE_LABEL = "aos.worktree";
 
 /**
- * Names of containers still running for a worktree (labelled at launch), or undefined when Docker
- * state could not be confirmed. Callers deciding whether a lease may be returned or reused must
- * treat both a non-empty list and undefined as "a writer may still exist".
+ * Names of containers belonging to a worktree (labelled at launch), in any state: a paused or
+ * stopped-but-present container can still resume writing, so existence alone blocks reuse.
+ * Returns undefined when the state is unknown: Docker could not be queried, or the recorded
+ * launching endpoint no longer matches the current one (the container may live on that daemon).
+ * Records from before endpoints were kept (no expectedEndpoint) query the current daemon.
  */
-export function survivingWorktreeContainers(worktreeId: string): string[] | undefined {
-  const result = dockerSync(["ps", "--filter", `label=${WORKTREE_LABEL}=${worktreeId}`, "--filter", "status=running", "--format", "{{.Names}}"]);
+export function survivingWorktreeContainers(worktreeId: string, expectedEndpoint?: string): string[] | undefined {
+  if (expectedEndpoint !== undefined && dockerEndpoint() !== expectedEndpoint) return undefined;
+  const result = dockerSync(["ps", "-a", "--filter", `label=${WORKTREE_LABEL}=${worktreeId}`, "--format", "{{.Names}}"]);
   return result.ok ? result.stdout.split("\n").filter(Boolean) : undefined;
 }
 
