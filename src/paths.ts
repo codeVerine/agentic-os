@@ -3,7 +3,6 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { AosError } from "./errors.ts";
-import { readTextFileInside } from "./fsutil.ts";
 import { gitOrEmpty } from "./git.ts";
 
 export interface AosPaths {
@@ -74,6 +73,42 @@ export function assertInitialised(paths: AosPaths): void {
   if (!existsSync(paths.secrets)) throw new AosError(`${paths.secrets} does not exist. Run "aos init" first.`);
 }
 
+/**
+ * Refuses private state paths inside a project mount (the checkout, a linked worktree's shared
+ * Git directory) that a session mounts read-write: a nested state root (AOS_ROOT under the
+ * project), or a private child such as secrets/run/gitdirs symlinked into the project, would be
+ * exposed through that mount and defeat the dedicated private mounts. Every path is canonicalized
+ * through its existing ancestors, so symlinked spellings of the same directory are still caught.
+ */
+export function assertStateOutsideProjectMounts(statePaths: readonly string[], mountRoots: readonly string[]): void {
+  const canonical = (path: string): string => {
+    const absolute = resolve(path);
+    const missing: string[] = [];
+    let current = absolute;
+    for (;;) {
+      try {
+        return join(realpathSync(current), ...missing.reverse());
+      } catch {
+        const parent = dirname(current);
+        if (parent === current) return absolute;
+        missing.push(basename(current));
+        current = parent;
+      }
+    }
+  };
+  const roots = mountRoots.map(canonical);
+  for (const statePath of statePaths) {
+    const resolved = canonical(statePath);
+    for (const root of roots) {
+      if (resolved === root || resolved.startsWith(root + sep)) {
+        throw new AosError(
+          `The aos state path ${statePath} is inside a project checkout or mounted Git directory (${root}) that a session mounts read-write: the agent could reach it through that mount, including secrets. Point the state root (AOS_ROOT) and its directories outside the project mounts.`,
+        );
+      }
+    }
+  }
+}
+
 export function locateProject(cwd: string): ProjectLocation {
   const here = realpathOrThrow(cwd, `Current directory ${cwd} does not exist.`);
   const root = gitRoot(here);
@@ -91,8 +126,8 @@ export function locateProject(cwd: string): ProjectLocation {
 }
 
 /**
- * Sandcastle mounts `root/.git` and, when that is a gitdir file, the directory two levels above the gitdir it
- * names, both at their host paths. For a linked worktree with an absolute gitdir that second mount is exactly the
+ * `aos <agent> --here` mounts `root` and, when `root/.git` is a gitdir file, the directory two levels above the
+ * gitdir it names at its host path. For a linked worktree with an absolute gitdir that second mount is exactly the
  * main repository's git directory; for any other gitdir file (such as `--separate-git-dir`) it can be an arbitrary
  * ancestor like the home directory, so only linked worktrees are accepted.
  * A relative gitdir resolves against the container path of `root` instead, and a submodule's `core.worktree`
@@ -130,15 +165,7 @@ export function assertGitMetadataMountable(root: string): void {
 }
 
 /**
- * Sandcastle copies the values in `<root>/.sandcastle/.env` into the container, and reads that file on the host
- * through any symlink. A symlink planted in the project would send a host-only file's values to the agent.
- */
-export function assertProjectEnvNotLinked(root: string): void {
-  readTextFileInside(root, join(root, ".sandcastle", ".env"));
-}
-
-/**
- * Host path of the shared git directory Sandcastle mounts at that same path for a linked worktree, or
+ * Host path of the shared git directory a `--here` launch mounts at that same path for a linked worktree, or
  * undefined when `root/.git` is a directory (a main checkout keeps its git directory inside the project mount).
  */
 export function sharedGitDirMount(root: string): string | undefined {

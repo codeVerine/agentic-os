@@ -59,11 +59,30 @@ process.env.AOS_DOCKER_CMD = writeFakeDocker(base).cmd;
 const hostTreehouseRoot = join(base, "custom-pool");
 process.env.TREEHOUSE_ROOT = hostTreehouseRoot;
 
+// A fake docker answers the surviving-container ps queries lease operations make, without a daemon.
+const fakeDockerBin = join(base, "fakebin");
+mkdirSync(fakeDockerBin, { recursive: true });
+writeFileSync(
+  join(fakeDockerBin, "docker"),
+  `#!/bin/sh
+[ "$1" = "--context" ] && shift 2
+case "$1" in
+  context) if [ -n "$FAKE_WORKTREE_CONTEXT_FAIL" ]; then echo "Error: context unavailable" >&2; exit 1; fi
+    printf 'fake-context\tunix:///fake.sock' ;;
+  ps) if [ -n "$FAKE_WORKTREE_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
+    printf '%s' "$FAKE_WORKTREE_PS" ;;
+esac
+exit 0
+`,
+);
+chmodSync(join(fakeDockerBin, "docker"), 0o755);
+process.env.PATH = `${fakeDockerBin}:${process.env.PATH}`;
+
 function treehouseCalls(): string[] {
   return existsSync(treehouseLog) ? readFileSync(treehouseLog, "utf8").trim().split("\n") : [];
 }
 
-const { resolveWorktreeTarget } = await import("../src/worktree.ts");
+const { resolveWorktreeTarget, rollbackFreshWorktree } = await import("../src/worktree.ts");
 const { projectKey, withRegistryLock, readRegistry } = await import("../src/registry.ts");
 const { worktreeCommand } = await import("../src/worktreeCli.ts");
 // cli.ts strips process.env before any treehouse call; treehouse must still see the host's pool root.
@@ -94,6 +113,7 @@ function branchWorktree(repoInfo: Repo, id: string): WorktreeRecord {
     createdAt: new Date().toISOString(),
     lastUsedAt: new Date().toISOString(),
     leaseId: "fake-lease",
+    dockerEndpoint: "context fake-context (unix:///fake.sock)",
   };
 }
 
@@ -247,7 +267,7 @@ function heldByThisProcess(record: WorktreeRecord): void {
 describe("aos worktree rm/prune with a still-running agent", () => {
   after(() => delete process.env.AOS_FAKE_STATUS);
 
-  test("rm refuses a merged, clean worktree whose aos lease holder is alive, unless --force", async () => {
+  test("rm refuses a merged, clean worktree whose aos lease holder is alive, even with --force", async () => {
     const r = repo("rm-live");
     const record = branchWorktree(r, "rm-live-1");
     await seed(r, record);
@@ -256,8 +276,8 @@ describe("aos worktree rm/prune with a still-running agent", () => {
     await assert.rejects(worktreeCommand(["rm", record.id], r.main, r.paths), new RegExp(`still in use by running aos process ${process.pid}`));
     assert.equal(readRegistry(r.paths, r.key).length, 1);
 
-    assert.equal(await worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), 0);
-    assert.equal(readRegistry(r.paths, r.key).length, 0);
+    await assert.rejects(worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), new RegExp(`still in use by running aos process ${process.pid}`));
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
   });
 
   test("prune skips a merged, clean worktree whose aos lease holder is alive", async () => {
@@ -431,6 +451,157 @@ describe("resolveWorktreeTarget", () => {
     assert.equal(existsSync(join(r.paths.gitdirs, r.key)) ? readdirSync(join(r.paths.gitdirs, r.key)).length : 0, 0);
     const branches = execFileSync("git", ["-C", r.main, "branch", "--list", "aos/*"], { encoding: "utf8" });
     assert.equal(branches.trim(), "");
+  });
+
+  test("rollbackFreshWorktree returns a fresh lease and removes its record, branch and git directory", async () => {
+    const { r, target, slot, session } = await leaseSession("rollback-fresh");
+    assert.ok(target.freshLease);
+    const callsBefore = treehouseCalls().length;
+
+    await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+
+    assert.deepEqual(readRegistry(r.paths, r.key), []);
+    assert.equal(existsSync(session.gitDir), false);
+    assert.equal(execFileSync("git", ["-C", r.main, "branch", "--list", target.branch as string], { encoding: "utf8" }).trim(), "");
+    assert.ok(treehouseCalls().slice(callsBefore).some((call) => call.includes(`return ${slot}`)));
+  });
+
+  test("rollbackFreshWorktree retains record, git directory and branch when the lease return is refused", async () => {
+    const r = repo("rollback-refused");
+    const slot = join(base, "rollback-fail-return-slot");
+    execFileSync("git", ["-C", r.main, "worktree", "add", "--quiet", "--detach", slot]);
+    process.env.AOS_FAKE_LEASE_PATH = slot;
+    const target = await resolveWorktreeTarget("claude", [], locateProject(r.main), r.paths, join(base, "rollback-refused-agent"));
+    assert.ok(target.freshLease);
+    assert.ok(target.session);
+    assert.ok(target.branch);
+
+    await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(target.session.gitDir), true);
+    assert.notEqual(execFileSync("git", ["-C", r.main, "branch", "--list", target.branch], { encoding: "utf8" }).trim(), "");
+  });
+
+  test("a fresh lease is refused when the Docker endpoint identity cannot be established", async () => {
+    const r = repo("endpoint-fail");
+    const getsBefore = treehouseCalls().filter((call) => call.includes(" get ")).length;
+    process.env.DOCKER_CONTEXT = "identity-failcase";
+    process.env.FAKE_WORKTREE_CONTEXT_FAIL = "1";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", [], locateProject(r.main), r.paths, join(base, "endpoint-fail-agent")),
+        /Could not establish the Docker endpoint identity/,
+      );
+    } finally {
+      delete process.env.DOCKER_CONTEXT;
+      delete process.env.FAKE_WORKTREE_CONTEXT_FAIL;
+    }
+    assert.equal(treehouseCalls().filter((call) => call.includes(" get ")).length, getsBefore);
+    assert.deepEqual(readRegistry(r.paths, r.key), []);
+  });
+
+  test("rm of a record with no Docker endpoint is unknown-state: non-force refuses, force removes", async () => {
+    const r = repo("rm-noendpoint");
+    const record = { ...branchWorktree(r, "rm-noendpoint-1") };
+    delete record.dockerEndpoint;
+    await seed(r, record);
+    await assert.rejects(worktreeCommand(["rm", record.id], r.main, r.paths), /could not be confirmed/);
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(await worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), 0);
+    assert.equal(readRegistry(r.paths, r.key).length, 0);
+  });
+
+  test("rollbackFreshWorktree retains the record when its endpoint was never recorded", async () => {
+    const { r, target, session } = await leaseSession("rollback-noendpoint");
+    await withRegistryLock(r.paths, r.key, (records) => ({
+      records: records.map((rec) => {
+        const copy = { ...rec };
+        delete copy.dockerEndpoint;
+        return copy;
+      }),
+      value: undefined,
+    }));
+    const callsBefore = treehouseCalls().length;
+    await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(session.gitDir), true);
+    assert.equal(treehouseCalls().slice(callsBefore).some((call) => call.includes(" return ")), false);
+  });
+
+  test("rollbackFreshWorktree retains the record while its container still runs", async () => {
+    const { r, target, session } = await leaseSession("rollback-container");
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    const callsBefore = treehouseCalls().length;
+    try {
+      await rollbackFreshWorktree(r.paths, r.key, r.main, target);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(session.gitDir), true);
+    assert.equal(treehouseCalls().slice(callsBefore).some((call) => call.includes(" return ")), false);
+  });
+
+  test("rm refuses while a container from an earlier launch still runs against the worktree", async () => {
+    const r = repo("rm-container");
+    const record = branchWorktree(r, "rm-container-1");
+    await seed(r, record);
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    try {
+      await assert.rejects(worktreeCommand(["rm", record.id], r.main, r.paths), /still running against this worktree/);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+  });
+
+  test("rm --force discards the lease when Docker state is unknown, but not while a container survives", async () => {
+    const r = repo("rm-force-docker");
+    const record = branchWorktree(r, "rm-force-docker-1");
+    await seed(r, record);
+    process.env.FAKE_WORKTREE_PS_FAIL = "1";
+    try {
+      assert.equal(await worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), 0);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 0);
+
+    const record2 = branchWorktree(r, "rm-force-docker-2");
+    await seed(r, record2);
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    try {
+      await assert.rejects(worktreeCommand(["rm", record2.id, "--force"], r.main, r.paths), /still running against this worktree/);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+  });
+
+  test("rm --force still refuses while the launcher is alive and Docker state is unknown", async () => {
+    const r = repo("rm-force-live");
+    const record = branchWorktree(r, "rm-force-live-1");
+    await seed(r, record);
+    heldByThisProcess(record);
+    process.env.FAKE_WORKTREE_PS_FAIL = "1";
+    try {
+      await assert.rejects(worktreeCommand(["rm", record.id, "--force"], r.main, r.paths), /still in use by running aos process/);
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+  });
+
+  test("rollbackFreshWorktree leaves a claimed (non-fresh) lease untouched", async () => {
+    const { r, target, session } = await leaseSession("rollback-claimed");
+    const callsBefore = treehouseCalls().length;
+
+    await rollbackFreshWorktree(r.paths, r.key, r.main, { ...target, freshLease: undefined });
+
+    assert.equal(readRegistry(r.paths, r.key).length, 1);
+    assert.equal(existsSync(session.gitDir), true);
+    assert.equal(treehouseCalls().slice(callsBefore).some((call) => call.includes(" return ")), false);
   });
 
   test("an explicit claude session id that ran in the main checkout resumes there instead of leasing", async () => {
@@ -615,6 +786,72 @@ describe("resuming a recorded worktree", () => {
       resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
       /not on its branch/,
     );
+  });
+
+  test("refuses while a container from an earlier launch still runs against the worktree", async () => {
+    const r = repo("verify-container");
+    const record = branchWorktree(r, "verify-container-1");
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+    process.env.FAKE_WORKTREE_PS = "aos-claude-old\n";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
+        /still running against this worktree/,
+      );
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS;
+    }
+    assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+  });
+
+  test("refuses when Docker state for an earlier container cannot be confirmed", async () => {
+    const r = repo("verify-docker-unknown");
+    const record = branchWorktree(r, "verify-docker-unknown-1");
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+    process.env.FAKE_WORKTREE_PS_FAIL = "1";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
+        /could not be confirmed/,
+      );
+    } finally {
+      delete process.env.FAKE_WORKTREE_PS_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+  });
+
+  test("refuses a legacy record when the Docker identity cannot be established", async () => {
+    const r = repo("verify-endpoint-fail");
+    const record = { ...branchWorktree(r, "verify-endpoint-fail-1") };
+    delete record.dockerEndpoint;
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+    process.env.DOCKER_CONTEXT = "identity-failcase";
+    process.env.FAKE_WORKTREE_CONTEXT_FAIL = "1";
+    try {
+      await assert.rejects(
+        resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent")),
+        /could not be confirmed/,
+      );
+    } finally {
+      delete process.env.DOCKER_CONTEXT;
+      delete process.env.FAKE_WORKTREE_CONTEXT_FAIL;
+    }
+    assert.equal(readRegistry(r.paths, r.key)[0]?.activePid, undefined);
+    assert.equal(readRegistry(r.paths, r.key)[0]?.dockerEndpoint, undefined);
+  });
+
+  test("resuming a legacy record persists the Docker endpoint it will launch on", async () => {
+    const r = repo("verify-endpoint");
+    const record = branchWorktree(r, "verify-endpoint-1");
+    await seed(r, record);
+    process.env.AOS_FAKE_STATUS = statusOf(record);
+
+    await resolveWorktreeTarget("claude", ["--continue"], locateProject(r.main), r.paths, join(base, "verify-agent"));
+
+    assert.equal(readRegistry(r.paths, r.key)[0]?.dockerEndpoint, "context fake-context (unix:///fake.sock)");
   });
 
   test("resumes into the recorded worktree at the subdirectory the conversation started in", async () => {

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { basename } from "node:path";
 import { AosError } from "./errors.ts";
+import { survivingWorktreeContainers } from "./docker.ts";
 import { deleteBranch, isMergedInto, isWorktreeClean, mainCheckout, mergeLocally } from "./git.ts";
 import { type AosPaths, gitCommonDir, locateProject } from "./paths.ts";
 import { formatLandingReview, landingReview } from "./landing.ts";
@@ -203,6 +204,10 @@ async function pruneWorktrees(cwd: string, paths: AosPaths): Promise<number> {
 
 function pruneOne(paths: AosPaths, key: string, mainRoot: string, record: WorktreeRecord): PruneOutcome {
   if (!existsSync(record.worktreePath)) {
+    if (survivingWorktreeContainers(record.id, record.dockerEndpoint)?.length !== 0) {
+      console.log(`aos: ${record.id} (${record.branch}) is gone from disk but its container state is unconfirmed or still running; skipping it.`);
+      return "kept";
+    }
     console.log(`aos: ${record.id} (${record.branch}) is gone from disk; dropping it from the registry.`);
     removeSessionGitDir(sessionGitPaths(paths, key, record.id));
     return "removed";
@@ -239,12 +244,33 @@ function removeOne(
   force: boolean,
   status: readonly TreehouseStatusEntry[] | undefined,
 ): void {
+  // A surviving container from an earlier launch still has this worktree mounted read-write:
+  // returning the lease (or dropping the record) could hand the folder to another session under
+  // it. Confirmed survivors block even --force (stop them first). Unknown Docker state also
+  // blocks, except under --force, which is the explicit recovery path when the original daemon
+  // endpoint is gone: the operator accepts that a survivor on another daemon could still write.
+  const survivors = survivingWorktreeContainers(record.id, record.dockerEndpoint);
+  if (survivors === undefined) {
+    if (!force) {
+      throw new AosError(
+        `Cannot remove ${record.id}: Docker state for its containers could not be confirmed (the Docker endpoint recorded with the lease is changed or unreachable). ` +
+          `Restore that endpoint, stop any surviving container there, and retry; or run "aos worktree rm ${record.id} --force" to discard the lease without that confirmation, accepting that a surviving container could still write to ${record.worktreePath}.`,
+      );
+    }
+    console.error(
+      `aos: WARNING: Docker state for ${record.id} could not be confirmed; removing it anyway because --force was given. If a container from this lease is still alive on another daemon, it may still write to ${record.worktreePath}.`,
+    );
+  } else if (survivors.length > 0) {
+    throw new AosError(`Cannot remove ${record.id}: container(s) ${survivors.join(", ")} from an earlier launch are still running against this worktree. Stop them first (docker stop ${survivors.join(" ")}), then remove it again.`);
+  }
+  // The live-launcher veto is unconditional, even under --force and even when Docker state is
+  // unknown: a running launcher may be writing right now or still starting its container.
+  const livePid = liveHolderPid(record, status);
+  if (livePid !== undefined) {
+    throw new AosError(`${record.id} is still in use by running aos process ${livePid}. Exit that agent first; --force cannot override a live launcher.`);
+  }
   const ended = leaseEnded(record, status);
   if (!force) {
-    const pid = liveHolderPid(record, status);
-    if (pid !== undefined) {
-      throw new AosError(`${record.id} is still in use by running aos process ${pid}. Exit that agent first, or run with --force.`);
-    }
     if (!ended && existsSync(record.worktreePath) && !isWorktreeClean(record.worktreePath)) {
       throw new AosError(`${record.worktreePath} has uncommitted changes. Commit or discard them, or run with --force.`);
     }

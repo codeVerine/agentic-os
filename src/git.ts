@@ -4,8 +4,9 @@ import { AosError } from "./errors.ts";
 /**
  * Env additions that stop a `git` process from running a repository's own hooks or spawning an
  * fsmonitor daemon, via the `GIT_CONFIG_*` env vars git reads as if they were `-c` overrides.
- * Shared by every host-side git call aos makes, directly or through Sandcastle, so a hook an agent
- * committed into a project (including one of its own worktrees) never runs on the Mac.
+ * Shared by every host-side git call aos makes, so a hook an agent committed into a project
+ * (including one of its own worktrees) never runs on the Mac. `GIT_CONFIG_PARAMETERS` is cleared too:
+ * git reads it after the numbered entries, so an ambient value would override these settings.
  */
 export function hookSafeGitEnv(): Record<string, string> {
   return {
@@ -14,6 +15,7 @@ export function hookSafeGitEnv(): Record<string, string> {
     GIT_CONFIG_VALUE_0: "/dev/null",
     GIT_CONFIG_KEY_1: "core.fsmonitor",
     GIT_CONFIG_VALUE_1: "false",
+    GIT_CONFIG_PARAMETERS: "",
   };
 }
 
@@ -24,7 +26,9 @@ export function hookSafeGitEnv(): Record<string, string> {
  * aos from quoting host paths into a `git config` shell command.
  */
 export function safeDirectoryEnv(paths: readonly string[]): Record<string, string> {
-  const env: Record<string, string> = { GIT_CONFIG_COUNT: String(paths.length) };
+  // GIT_CONFIG_PARAMETERS is cleared: git reads it after the numbered entries, so an ambient value
+  // from a secrets section could otherwise override the safe.directory list set here.
+  const env: Record<string, string> = { GIT_CONFIG_COUNT: String(paths.length), GIT_CONFIG_PARAMETERS: "" };
   paths.forEach((path, index) => {
     env[`GIT_CONFIG_KEY_${index}`] = "safe.directory";
     env[`GIT_CONFIG_VALUE_${index}`] = path;
@@ -33,9 +37,9 @@ export function safeDirectoryEnv(paths: readonly string[]): Record<string, strin
 }
 
 /**
- * Runs `git` on the host with the same hook and fsmonitor protection aos gives Sandcastle's own
- * git calls (see `hookSafeGitEnv`), so every host-side git call aos makes shares it, no matter the
- * caller's own `env` or the ambient process env it runs under.
+ * Runs `git` on the host with the hook and fsmonitor protection of `hookSafeGitEnv`, so every
+ * host-side git call aos makes shares it, no matter the caller's own `env` or the ambient process
+ * env it runs under.
  */
 export function spawnGit(
   args: readonly string[],

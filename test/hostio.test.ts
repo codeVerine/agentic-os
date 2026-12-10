@@ -7,7 +7,7 @@ import { after, describe, test } from "node:test";
 import { promisify } from "node:util";
 import { applyDefaults } from "../src/defaults.ts";
 import { readTextFileInside, writePrivateFileAtomic } from "../src/fsutil.ts";
-import { assertGitMetadataMountable, assertProjectEnvNotLinked } from "../src/paths.ts";
+import { assertGitMetadataMountable } from "../src/paths.ts";
 import { initCommittedRepo } from "./helpers.ts";
 
 const run = promisify(execFile);
@@ -75,17 +75,6 @@ describe("host reads", () => {
     assert.equal(readTextFileInside(root, join(root, "no-dir", "a.json")), undefined);
     writeFileSync(join(root, "a.json"), "{}");
     assert.equal(readTextFileInside(root, join(root, "a.json")), "{}");
-  });
-
-  test("the project's .sandcastle/.env may not be a symlink", () => {
-    const project = initCommittedRepo(scratch("project"));
-    mkdirSync(join(project, ".sandcastle"));
-    assertProjectEnvNotLinked(project);
-    writeFileSync(join(project, ".sandcastle", ".env"), "A=1\n");
-    assertProjectEnvNotLinked(project);
-    rmSync(join(project, ".sandcastle", ".env"));
-    symlinkSync(join(base, "host-only.json"), join(project, ".sandcastle", ".env"));
-    assert.throws(() => assertProjectEnvNotLinked(project), /is a symlink/);
   });
 });
 

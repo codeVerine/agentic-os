@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { aosPaths, gitCommonDir } from "../src/paths.ts";
+import { PROXY_ENV_NAMES } from "../src/container.ts";
 import type { WorktreeRecord } from "../src/registry.ts";
 import { initCommittedRepo, writeFakeDocker } from "./helpers.ts";
 
@@ -228,9 +229,12 @@ describe("syncSession", () => {
     assert.equal(git(s.slot, "status", "--porcelain"), "");
     assert.equal(git(s.main, "for-each-ref", "refs/aos"), "");
     const call = dockerCalls()[before] ?? [];
-    assert.deepEqual(call.slice(0, 5), ["run", "--rm", "--network", "none", "--cap-drop"]);
+    const runIndex = call.indexOf("run");
+    assert.deepEqual(call.slice(runIndex, runIndex + 5), ["run", "--rm", "--network", "none", "--cap-drop"]);
     assert.ok(call.includes(`${s.session.gitDir}:${s.session.gitDir}:ro`));
     assert.ok(call.includes(`${join(s.commonDir, "objects")}:${join(s.commonDir, "objects")}:ro`));
+    // The Docker CLI's own proxies (credentials included) must be suppressed here too.
+    for (const name of PROXY_ENV_NAMES) assert.ok(call.includes(`${name}=`), name);
   });
 
   test("starts no container when the session has nothing new", async () => {

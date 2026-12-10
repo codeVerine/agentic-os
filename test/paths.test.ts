@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { AosError } from "../src/errors.ts";
-import { aosRoot, locateProject, sandboxName, sharedGitDirMount } from "../src/paths.ts";
+import { aosRoot, assertStateOutsideProjectMounts, locateProject, sandboxName, sharedGitDirMount } from "../src/paths.ts";
 import { commitEmpty, initRepo } from "./helpers.ts";
 
 describe("aosRoot", () => {
@@ -21,6 +21,40 @@ describe("aosRoot", () => {
 
   test("ignores a blank AOS_ROOT", () => {
     assert.equal(aosRoot({ AOS_ROOT: "  " }), join(homedir(), "AgenticOS"));
+  });
+});
+
+describe("assertStateOutsideProjectMounts", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-stateroot-")));
+  after(() => rmSync(base, { recursive: true, force: true }));
+
+  test("allows state paths outside or beside the mounts", () => {
+    const project = join(base, "project");
+    mkdirSync(project, { recursive: true });
+    assertStateOutsideProjectMounts([join(base, "state"), join(base, "state", "secrets")], [project]);
+    assertStateOutsideProjectMounts([join(base, "projectile-state")], [project]);
+  });
+
+  test("rejects the mount itself and paths nested inside it, including via symlink", () => {
+    const project = join(base, "proj2");
+    mkdirSync(join(project, "nested"), { recursive: true });
+    assert.throws(() => assertStateOutsideProjectMounts([project], [project]), /inside a project checkout/);
+    assert.throws(() => assertStateOutsideProjectMounts([join(project, "nested", "state")], [project]), /inside a project checkout/);
+    const link = join(base, "state-link");
+    symlinkSync(join(project, "nested"), link);
+    assert.throws(() => assertStateOutsideProjectMounts([link], [project]), /inside a project checkout/);
+  });
+
+  test("rejects a private child symlinked into the project and a root under the Git mount", () => {
+    const project = join(base, "proj3");
+    const stateRoot = join(base, "state3");
+    mkdirSync(join(project, "real-secrets"), { recursive: true });
+    mkdirSync(stateRoot, { recursive: true });
+    symlinkSync(join(project, "real-secrets"), join(stateRoot, "secrets"));
+    assert.throws(() => assertStateOutsideProjectMounts([join(stateRoot, "secrets")], [project]), /inside a project checkout/);
+    const gitMount = join(base, "proj3-git", "commondir");
+    mkdirSync(gitMount, { recursive: true });
+    assert.throws(() => assertStateOutsideProjectMounts([join(gitMount, "state")], [project, gitMount]), /inside a project checkout/);
   });
 });
 

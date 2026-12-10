@@ -3,7 +3,7 @@ import { AGENT_NAMES, AGENTS, agentSpec, isAgentName } from "./agents.ts";
 import { buildImage, hostIds } from "./docker.ts";
 import { runDoctor } from "./doctor.ts";
 import { AosError } from "./errors.ts";
-import { replaceProcessEnv, sandcastleHostEnv } from "./hostenv.ts";
+import { replaceProcessEnv, aosHostEnv } from "./hostenv.ts";
 import { setupGithubApp } from "./githubSetup.ts";
 import { initRoot } from "./init.ts";
 import { launchAgent } from "./launch.ts";
@@ -47,7 +47,7 @@ const USAGE = `Usage: aos <command>
                                       Manage this project's aos-leased worktrees; run without args
                                       for details
 
-Agents run inside a Sandcastle Docker sandbox. Run agent commands from any
+Agents run inside a hardened Docker container. Run agent commands from any
 directory inside a git repository with at least one commit; arguments after
 the agent name go to the agent CLI. Each launch gets its own git worktree from
 aos's own treehouse pool, on a fresh branch under aos/ with a private git directory
@@ -58,7 +58,7 @@ worktrees and runs in the current repository, with no git protection.`;
 async function main(argv: readonly string[]): Promise<number> {
   const hostEnv = { ...process.env };
   const paths = aosPaths(aosRoot(hostEnv));
-  replaceProcessEnv(sandcastleHostEnv(hostEnv));
+  replaceProcessEnv(aosHostEnv(hostEnv));
 
   const [command, ...rest] = argv;
   if (command === undefined || command === "help" || command === "--help" || command === "-h") {

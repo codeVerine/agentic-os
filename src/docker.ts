@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AosError } from "./errors.ts";
 
@@ -20,22 +20,67 @@ export function hostIds(): HostIds {
   return { uid: process.getuid(), gid: process.getgid() };
 }
 
-function docker(args: readonly string[]): { ok: boolean; stdout: string; stderr: string } {
-  const result = spawnSync("docker", args, { encoding: "utf8" });
+export function dockerSync(args: readonly string[], timeoutMs: number = 30_000): { ok: boolean; stdout: string; stderr: string } {
+  // Bounded so a stalled Docker client cannot block cleanup (or any caller) forever. SIGKILL, not
+  // the default SIGTERM: a client that ignores SIGTERM would otherwise still be waited on.
+  const result = spawnSync("docker", [...dockerSelection().args, ...args], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL" });
   if (result.error) return { ok: false, stdout: "", stderr: result.error.message };
   return { ok: result.status === 0, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 }
 
 export function dockerServerVersion(): { version?: string; error?: string } {
-  const result = docker(["version", "--format", "{{.Server.Version}}"]);
+  const result = dockerSync(["version", "--format", "{{.Server.Version}}"]);
   return result.ok ? { version: result.stdout } : { error: result.stderr || "docker version failed" };
+}
+
+interface DockerSelection {
+  /** Extra leading docker args pinning the resolved context, empty when DOCKER_HOST selects it. */
+  readonly args: readonly string[];
+  /** Verified identity of the selected daemon, or undefined when it could not be established. */
+  readonly endpoint: string | undefined;
+}
+
+let resolvedSelection: { key: string; selection: DockerSelection } | undefined;
+
+/**
+ * The Docker selection for this process, resolved once and pinned: every dockerSync call passes
+ * the same `--context`, so a context switch in another shell cannot separate the endpoint
+ * recorded with a lease from the daemon a container actually launches on or is later checked
+ * against. Keyed by the DOCKER_HOST/DOCKER_CONTEXT env values so changing them re-resolves.
+ * A failed identity lookup yields endpoint undefined: never a match for a recorded endpoint.
+ */
+function dockerSelection(): DockerSelection {
+  const key = `${process.env.DOCKER_HOST ?? ""}|${process.env.DOCKER_CONTEXT ?? ""}`;
+  if (resolvedSelection?.key === key) return resolvedSelection.selection;
+  let selection: DockerSelection;
+  if (process.env.DOCKER_HOST) {
+    selection = { args: [], endpoint: `DOCKER_HOST=${process.env.DOCKER_HOST}` };
+  } else {
+    const result = spawnSync("docker", ["context", "inspect", "--format", "{{.Name}}\t{{.Endpoints.docker.Host}}"], {
+      encoding: "utf8",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
+    const [name, host] = !result.error && result.status === 0 ? result.stdout.trim().split("\t") : [];
+    selection = name && host ? { args: ["--context", name], endpoint: `context ${name} (${host})` } : { args: [], endpoint: undefined };
+  }
+  resolvedSelection = { key, selection };
+  return selection;
+}
+
+/** The pinned selection's leading docker args, for subprocesses that spawn docker directly. */
+export function dockerSelectionArgs(): readonly string[] {
+  return dockerSelection().args;
+}
+
+/** Verified identity of this process's pinned Docker daemon, or undefined when unestablished. */
+export function dockerEndpointId(): string | undefined {
+  return dockerSelection().endpoint;
 }
 
 /** Where the docker CLI connects, for diagnostics: DOCKER_HOST or the current context's endpoint. */
 export function dockerEndpoint(): string {
-  if (process.env.DOCKER_HOST) return `DOCKER_HOST=${process.env.DOCKER_HOST}`;
-  const result = docker(["context", "inspect", "--format", "{{.Name}} ({{.Endpoints.docker.Host}})"]);
-  return result.ok ? `context ${result.stdout}` : "default endpoint";
+  return dockerEndpointId() ?? "default endpoint";
 }
 
 const CONTEXT_HASH_LABEL = "aos.context-hash";
@@ -60,7 +105,7 @@ export interface ImageConfig {
 
 /** The image's configuration, or undefined when the image is not built. */
 export function imageConfig(image = IMAGE): ImageConfig | undefined {
-  const result = docker(["image", "inspect", image, "--format", "{{json .Config}}"]);
+  const result = dockerSync(["image", "inspect", image, "--format", "{{json .Config}}"]);
   return result.ok ? (JSON.parse(result.stdout) as ImageConfig) : undefined;
 }
 
@@ -94,6 +139,7 @@ export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
   const result = spawnSync(
     "docker",
     [
+      ...dockerSelection().args,
       "build",
       "--build-arg",
       `AGENT_UID=${ids.uid}`,
@@ -112,46 +158,68 @@ export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
   return result.status ?? 1;
 }
 
-const LAUNCH_MARKER_DIR = "/mnt/aos-launch";
+/** Label on every container aos starts for a launch, holding that launch's random id. */
+export const LAUNCH_LABEL = "aos.launch";
 
 /**
- * Container path a launch mounts its private run directory at. Sandcastle names its containers
- * itself and does not expose the name, but the mount destination is unique to one launch, so it
- * identifies exactly that launch's container.
+ * Force-removes the launch's container, running or stopped. Synchronous so it can run in an exit handler.
+ * Returns a problem naming the launch when Docker could not list or remove it, so a failed cleanup is
+ * reported instead of silently leaving a container behind.
  */
-export function launchMarkerPath(runDir: string): string {
-  return `${LAUNCH_MARKER_DIR}/${basename(runDir)}`;
+export function removeLaunchContainers(launchId: string): string | undefined {
+  const label = `${LAUNCH_LABEL}=${launchId}`;
+  const found = dockerSync(["ps", "-aq", "--no-trunc", "--filter", `label=${label}`]);
+  if (!found.ok) return `Could not remove the container for launch ${launchId}: docker ps failed (${found.stderr || "no error given"})`;
+  const ids = found.stdout.split("\n").filter(Boolean);
+  if (ids.length === 0) return undefined;
+  const removed = dockerSync(["rm", "-f", ...ids]);
+  return removed.ok ? undefined : `Could not remove the container for launch ${launchId}: docker rm failed (${removed.stderr || "no error given"})`;
 }
 
-/** Force-removes the container, running or stopped, that mounts `markerPath`. Synchronous so it can run in an exit handler. */
-export function removeLaunchContainers(markerPath: string): void {
-  const found = docker(["ps", "-aq", "--no-trunc", "--filter", `volume=${markerPath}`]);
-  const ids = found.ok ? found.stdout.split("\n").filter(Boolean) : [];
-  if (ids.length > 0) docker(["rm", "-f", ...ids]);
+/** Label holding the worktree registry id a launch writes to, so lease operations can find its containers. */
+export const WORKTREE_LABEL = "aos.worktree";
+
+/**
+ * Names of containers belonging to a worktree (labelled at launch), in any state: a paused or
+ * stopped-but-present container can still resume writing, so existence alone blocks reuse.
+ * Returns undefined when the state is unknown: Docker could not be queried, the recorded
+ * launching endpoint no longer matches the current one (the container may live on that
+ * daemon), or no endpoint was ever recorded for the lease (a missing endpoint never
+ * falls back to trusting the current daemon's empty result).
+ */
+export function survivingWorktreeContainers(worktreeId: string, expectedEndpoint?: string): string[] | undefined {
+  if (expectedEndpoint === undefined || dockerEndpointId() !== expectedEndpoint) return undefined;
+  const result = dockerSync(["ps", "-a", "--filter", `label=${WORKTREE_LABEL}=${worktreeId}`, "--format", "{{.Names}}"]);
+  return result.ok ? result.stdout.split("\n").filter(Boolean) : undefined;
 }
 
-/** Stopped containers started from the aos image by Sandcastle, left behind by sessions that could not clean up. */
-export function leftoverContainers(image = IMAGE): string[] {
-  const result = docker([
-    "ps",
-    "-aq",
-    "--no-trunc",
-    "--filter",
-    `ancestor=${image}`,
-    "--filter",
-    "name=^sandcastle-",
-    "--filter",
-    "status=exited",
-    "--filter",
-    "status=dead",
-  ]);
+/**
+ * Running containers carrying the launch label. A live launch keeps one while its agent runs, so Doctor
+ * only reports these; a running container whose host aos died is stopped by its liveness watchdog.
+ */
+export function runningLaunchContainers(): string[] {
+  const result = dockerSync(["ps", "-aq", "--no-trunc", "--filter", `label=${LAUNCH_LABEL}`, "--filter", "status=running"]);
   return result.ok ? result.stdout.split("\n").filter(Boolean) : [];
+}
+
+/**
+ * Stopped containers left behind by launches that could not clean up: those carrying the launch label, and
+ * those Sandcastle started from the aos image (`sandcastle-*`) before aos ran containers itself.
+ */
+export function leftoverContainers(image = IMAGE): string[] {
+  const stopped = ["--filter", "status=exited", "--filter", "status=dead"];
+  const ids = new Set<string>();
+  for (const filters of [["--filter", `label=${LAUNCH_LABEL}`], ["--filter", `ancestor=${image}`, "--filter", "name=^sandcastle-"]]) {
+    const result = dockerSync(["ps", "-aq", "--no-trunc", ...filters, ...stopped]);
+    if (result.ok) for (const id of result.stdout.split("\n").filter(Boolean)) ids.add(id);
+  }
+  return [...ids];
 }
 
 /** Removes the given containers; `removed` counts those docker confirmed, `error` is docker's stderr when any failed. */
 export function removeContainers(ids: readonly string[]): { removed: number; error?: string } {
   if (ids.length === 0) return { removed: 0 };
-  const result = docker(["rm", ...ids]);
+  const result = dockerSync(["rm", ...ids]);
   const removed = result.stdout.split("\n").filter(Boolean).length;
   return result.ok ? { removed } : { removed, error: result.stderr };
 }

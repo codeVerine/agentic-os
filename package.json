@@ -2,7 +2,7 @@
   "name": "agentic-os",
   "version": "0.1.0",
   "private": true,
-  "description": "aos: run coding agents interactively inside Sandcastle Docker sandboxes",
+  "description": "aos: run coding agents interactively inside hardened Docker containers",
   "type": "module",
   "bin": {
     "aos": "dist/cli.js"
@@ -19,9 +19,6 @@
     "prepare": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json",
     "test": "node --test \"test/**/*.test.ts\""
-  },
-  "dependencies": {
-    "@ai-hero/sandcastle": "0.12.0"
   },
   "devDependencies": {
     "@types/node": "24.19.0",

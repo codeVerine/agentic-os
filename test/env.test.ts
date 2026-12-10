@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { AGENT_NAMES, AGENTS } from "../src/agents.ts";
-import { dockerEndpointEnv, hostToolEnv, sandcastleHostEnv, terminalEnv } from "../src/hostenv.ts";
+import { dockerEndpointEnv, hostToolEnv, aosHostEnv, terminalEnv } from "../src/hostenv.ts";
 import { parseSecretsEnv, selectAgentEnv, unroutedKeys } from "../src/secrets.ts";
 
 describe("selectAgentEnv", () => {
@@ -60,13 +60,15 @@ describe("selectAgentEnv", () => {
   });
 });
 
-describe("sandcastleHostEnv", () => {
+describe("aosHostEnv", () => {
   const hostEnv = {
     PATH: "/usr/bin",
     HOME: "/Users/me",
     LANG: "en_US.UTF-8",
     LC_CTYPE: "UTF-8",
     DOCKER_HOST: "unix:///tmp/docker.sock",
+    AOS_MEMORY: "8g",
+    AOS_PIDS_LIMIT: "512",
     ANTHROPIC_API_KEY: "host-secret",
     GH_TOKEN: "host-gh",
     SSH_AUTH_SOCK: "/tmp/ssh.sock",
@@ -76,17 +78,19 @@ describe("sandcastleHostEnv", () => {
     GIT_CONFIG_VALUE_0: "/host/hooks",
   };
 
-  test("keeps what docker needs and drops host secrets and git overrides", () => {
-    const env = sandcastleHostEnv(hostEnv, "/nonexistent-home");
+  test("keeps what docker and session tuning need and drops host secrets and git overrides", () => {
+    const env = aosHostEnv(hostEnv, "/nonexistent-home");
     assert.equal(env.PATH, "/usr/bin");
     assert.equal(env.HOME, "/Users/me");
     assert.equal(env.LC_CTYPE, "UTF-8");
     assert.equal(env.DOCKER_HOST, "unix:///tmp/docker.sock");
+    assert.equal(env.AOS_MEMORY, "8g");
+    assert.equal(env.AOS_PIDS_LIMIT, "512");
     for (const key of ["ANTHROPIC_API_KEY", "GH_TOKEN", "SSH_AUTH_SOCK", "GIT_DIR"]) assert.equal(env[key], undefined, key);
   });
 
   test("disables repository hooks and fsmonitor for host git", () => {
-    const env = sandcastleHostEnv(hostEnv, "/nonexistent-home");
+    const env = aosHostEnv(hostEnv, "/nonexistent-home");
     assert.deepEqual(
       {
         count: env.GIT_CONFIG_COUNT,

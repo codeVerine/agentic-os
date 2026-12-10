@@ -40,6 +40,7 @@ const { appendFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[0] === "--context") args.splice(0, 2);
 const image = args.indexOf("aos-dev:local");
 if (args[0] !== "run" || image < 0) process.exit(0);
 const outMount = args.find((a) => a.endsWith(":/out"));

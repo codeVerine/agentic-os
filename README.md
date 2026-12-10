@@ -4,9 +4,9 @@ Personal agentic OS for software development.
 
 This repository holds `aos`, a small Node/TypeScript CLI. `aos` opens a coding agent's own interactive
 interface (Claude Code, Codex, OpenCode or Pi) for the project you are in, with the agent running in a
-Docker container through [Sandcastle](https://github.com/mattpocock/sandcastle) instead of directly on the
-Mac. You `cd` into a project and run `aos pi` the same way you would run `pi`: the same interface, the same
-model picker, the same keys.
+Docker container that `aos` starts and attaches to itself, instead of directly on the Mac. You `cd` into a
+project and run `aos pi` the same way you would run `pi`: the same interface, the same model picker, the same
+keys.
 
 Every launch gets its own git worktree, leased from the project's
 [treehouse](https://github.com/kunchenguid/treehouse) pool, so several agents can work on one project at
@@ -29,10 +29,12 @@ repository directly, the way earlier versions of `aos` always did. See "Worktree
   also pull, push and open pull requests for that one project's repository, and nothing else on GitHub.
 - Each launch starts its own throwaway container and removes it when the session ends: on a normal exit, when
   the agent exits non-zero, and on Ctrl-C, `SIGTERM` or a closed terminal (`SIGHUP`). `aos` finds the
-  container by a per-launch mount, so it never touches another session's container. A launch whose `aos`
-  process is killed with `SIGKILL`, or whose Mac loses power, cannot clean up and leaves its container
-  behind; `aos doctor --clean` removes the stopped ones (see "Commands"). A launch killed while its container
-  is still being created can also leave a container that `doctor` does not list; remove it with `docker rm`.
+  container by a per-launch label, so it never touches another session's container. Each container's main
+  process watches a heartbeat file `aos` touches while it runs: if the `aos` process is killed with
+  `SIGKILL`, or a removal fails, the heartbeat stops and the container stops and removes itself within
+  about 35 seconds. A launch killed while its container is still being created can also leave a container
+  that `doctor` does not list; remove it with `docker rm`. `aos doctor` warns about any running aos
+  containers, and `aos doctor --clean` removes the stopped ones (see "Commands").
 - Each agent logs in once, inside a container. That login is stored under `~/AgenticOS/secrets/<agent>/` and
   shared by every project, so the Mac's own agent logins are never touched, and a token refreshed in a
   container never logs the Mac's own tools out.
@@ -161,7 +163,7 @@ aos opencode --help
 | Command | What it does |
 | --- | --- |
 | `aos init` | Creates `AOS_ROOT` with an optional `projects/`, `secrets/` (0700), `secrets/env` (0600) and one login directory per agent. Safe to re-run; it resets the secrets permissions. |
-| `aos doctor [--clean]` | Checks that Docker is reachable (including Docker Desktop's `~/.docker/run/docker.sock`), that `aos-dev:local` exists, matches your UID/GID and was built from this version of `docker/`, that `secrets/env` parses, whether GitHub access is configured and its key is usable, that `treehouse` is available (vendored `AOS_ROOT/bin/`, `AOS_TREEHOUSE_CMD` or `PATH`) and meets the minimum version, and which agents have a saved login or keys. It also reports stopped `aos-dev` containers left behind by sessions that could not clean up after themselves (for example after a `SIGKILL`, or a Docker restart, which shows as `Exited (255)`), and `aos doctor --clean` removes them. It only touches stopped containers named `sandcastle-*` that were started from `aos-dev:local`, never a running session. |
+| `aos doctor [--clean]` | Checks that Docker is reachable (including Docker Desktop's `~/.docker/run/docker.sock`), that `aos-dev:local` exists, matches your UID/GID and was built from this version of `docker/`, that `secrets/env` parses, whether GitHub access is configured and its key is usable, that `treehouse` is available (vendored `AOS_ROOT/bin/`, `AOS_TREEHOUSE_CMD` or `PATH`) and meets the minimum version, and which agents have a saved login or keys. It also reports stopped `aos-dev` containers left behind by sessions that could not clean up after themselves (for example after a `SIGKILL`, or a Docker restart, which shows as `Exited (255)`), and `aos doctor --clean` removes them. It only touches stopped containers that aos launched (labelled `aos.launch`) or old `sandcastle-*` containers from `aos-dev:local`, never a running session. |
 | `aos image build [docker build args]` | Builds `aos-dev:local` from `docker/Dockerfile` with `AGENT_UID`/`AGENT_GID` set to your Mac user, and labels it with a hash of `docker/`. Launches, logins and `aos doctor` refuse an image whose label does not match the installed aos, so rebuild after upgrading aos. |
 | `aos treehouse install [--force] [--version=X]` | Downloads the pinned treehouse release into `AOS_ROOT/bin/` (no sudo) and verifies it runs. Skipped when a working binary is already there unless `--force`. |
 | `aos image update [--check] [--yes]` | Checks the pinned agent CLIs against npm, shows what would change, and rebuilds the image after confirmation (`--check` only reports). |
@@ -173,7 +175,7 @@ aos opencode --help
 | `aos claude --here` / etc. `[args]` | Opens the agent's interactive interface in the current directory, no worktree. |
 | `aos worktree list` | Lists this project's aos-leased worktrees: id, agent, lease state, branch, clean/dirty, merged/unmerged. A session whose commits are waiting to be imported is imported first (or marked `unsynced` while its agent still runs). |
 | `aos worktree merge <id>` | Imports that session's commits, then merges its branch, locally, into the branch checked out in the project's main checkout, whichever of its worktrees you run the command from. |
-| `aos worktree rm <id> [--force]` | (Also spelled `remove`.) Returns the lease, removes the session's git directory and deletes the branch. Imports the session's commits first, and refuses while an `aos` process is still running an agent in it, or on uncommitted changes or a branch not yet merged into the main checkout's current branch, unless `--force`. Run from the main checkout or any of its worktrees, it checks against the main checkout. A worktree whose treehouse lease already ended outside `aos` is left alone, since its folder may now belong to another session; only its record and branch are removed. |
+| `aos worktree rm <id> [--force]` | (Also spelled `remove`.) Returns the lease, removes the session's git directory and deletes the branch. Imports the session's commits first, and refuses while an `aos` process is still running an agent in it (even `--force` cannot override a live launcher), or on uncommitted changes or a branch not yet merged into the main checkout's current branch, unless `--force`. Removal also refuses while a container from an earlier launch of that worktree still exists on the Docker daemon recorded with the lease (or while that daemon's state cannot be confirmed); restore that endpoint and stop the container there to proceed, or use `--force` to discard the lease without confirming Docker state, accepting that a surviving container could still write to the folder. Run from the main checkout or any of its worktrees, it checks against the main checkout. A worktree whose treehouse lease already ended outside `aos` is left alone, since its folder may now belong to another session; only its record and branch are removed. |
 | `aos worktree prune` | Runs the same removal as `rm`, without `--force`, on every worktree that is already merged and clean, skipping any an `aos` process is still running an agent in. |
 
 ## Worktrees
@@ -340,17 +342,21 @@ MY_ROUTER_API_KEY=...
 `AOS_GITHUB_APP_KEY_FILE` are read by `aos` itself, never passed to a container, and are not warned about
 (see "GitHub access").
 
-A key reaches the agent as an environment variable, but never through `docker run -e`: `aos` writes the
-agent's keys to a mode 0600 file in the launch's private run directory, and the launcher exports them and
-deletes the file before the agent starts. So keys do not show in the Mac's process list, in `docker inspect`
-or Docker Desktop, or in a container left behind after a crash once the launcher has deleted the file. If
-`aos` is killed with `SIGKILL` after Docker starts but before that deletion, the exit handler cannot run and
-the plaintext file remains on the Mac. `aos doctor --clean` removes stopped containers only; it does not
-remove the file. Once the interrupted launch is gone, check the private
-`AOS_ROOT/state/run/<agent>-*/agent-secrets.sh` files and delete any that are left, along with their run
-directories. A key value cannot contain a line break. Keys
-named `HOME`, or named like a variable `aos` sets for git and GitHub access, are not passed. Agents with built-in support for the provider pick it up
-directly: OpenRouter appears in Pi's and OpenCode's model pickers as soon as `OPENROUTER_API_KEY` is set.
+A key reaches the agent as an environment variable, but never through `docker run -e` or the container's
+configuration: `aos` writes the launch's environment to a mode 0600 `session.env` file in its private run
+directory and passes it to `docker exec --env-file` when the agent starts. Only `HOME` is set to a value on `docker run` (proxy variables are set empty, so a proxy with credentials
+in the Docker CLI's own config is never injected into the container). So keys do not show in the Mac's
+process list, in `docker inspect` or Docker Desktop, or in a `docker run` error message. The exec wrapper
+unlinks the env file before the agent starts, and `aos` removes it again on any failure path, so plaintext
+keys sit on disk for seconds. `aos` stops the container on a normal exit or a caught signal. If `aos` is
+killed with `SIGKILL` before the agent starts (or the Mac loses power), the container stops itself (see
+above) while the plaintext file can stay in the private run directory. Once the interrupted launch is
+gone, check `AOS_ROOT/state/run/<agent>-*/session-env/session.env` and delete any leftover files and
+their run directories. A key value cannot contain a line break, and one line over 64 KiB is refused (Docker's
+`--env-file` parser limit). The environment file
+is created exclusively and only the launch's own variables are read from it. Agents with built-in support
+for the provider pick keys up directly: OpenRouter appears in Pi's and OpenCode's model pickers as soon as
+`OPENROUTER_API_KEY` is set.
 For a provider an agent does not know, add it to that agent's own configuration inside its login directory,
 where it persists for every project:
 
@@ -514,10 +520,11 @@ What is **not** closed:
 - Docker's default network, the API keys in the agent's own environment (a turned agent can read and send
   them) and the other items under "Deliberately skipped for now".
 
-**No route back to root inside the container.** The agent and everything it starts run with `no_new_privs`
-(`setpriv --no-new-privs`), and the image has no setuid or setgid binaries. The image has no `sudo`; installing
-system packages from a session was never possible and still is not. After upgrading `aos`, run
-`aos image build`: launches refuse the older image until you do.
+**No route back to root inside the container.** Every `docker run` aos starts uses
+`--cap-drop ALL --security-opt no-new-privileges`, so the agent, its children and any other process in the
+container have `NoNewPrivs: 1` and an empty capability bounding set. The image has no setuid or setgid
+binaries and no `sudo`; installing system packages from a session was never possible and still is not.
+After upgrading `aos`, run `aos image build`: launches refuse the older image until you do.
 
 Every host git call `aos` itself makes still runs with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 Your own git commands in a project you ran `--here` in have no protection.
@@ -533,11 +540,12 @@ This is the MVP's first slice. It skips, on purpose:
   force pushes and branch deletion with your own `gh` auth (the App's token cannot do that itself).
   Without the App configured, containers get no GitHub credentials and `gh` in the image is unauthenticated.
 - Host metrics, ZeroClaw, Telegram and notifications.
-- Deeper isolation and hardening: dropped capabilities, read-only root filesystem, egress filtering and
-  fresh per-session clones. Two opt-ins exist today: `AOS_NETWORK` (one network, or several
-  comma-separated) attaches sessions to your own networks instead of Docker's default bridge, which on
-  Docker Desktop can reach services on the Mac's localhost; `AOS_CPUS` caps session CPUs
-  (`aos doctor` shows both).
+- Deeper isolation and hardening: a read-only root filesystem, egress filtering and fresh per-session
+  clones. Capabilities are already dropped (`--cap-drop ALL`). Three opt-ins exist today: `AOS_NETWORK`
+  (one network, or several comma-separated) attaches sessions to your own networks instead of Docker's
+  default bridge, which on Docker Desktop can reach services on the Mac's localhost; `AOS_CPUS` caps
+  session CPUs; `AOS_MEMORY` caps memory and swap; `AOS_PIDS_LIMIT` raises the always-on process limit of
+  4096 (`aos doctor` shows all of them).
 - Multi-arch image publishing and CI; the image is built locally.
 
 ## Development

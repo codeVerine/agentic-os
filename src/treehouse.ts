@@ -17,14 +17,14 @@ const TREEHOUSE_CMD = process.env.AOS_TREEHOUSE_CMD?.trim() || "treehouse";
 
 /**
  * The aos root captured when this module loads: cli.ts later strips process.env down to what
- * Sandcastle may see (dropping AOS_ROOT), so the vendored lookup below cannot read it live.
+ * aos keeps (dropping AOS_ROOT), so the vendored lookup below cannot read it live.
  * An AOS_ROOT still present in process.env (tests, direct API use) wins over this capture.
  */
 const AOS_ROOT_AT_LOAD = aosRoot();
 
 /**
  * The host's treehouse settings (TREEHOUSE_ROOT and friends), captured when this module loads:
- * cli.ts later strips process.env down to what Sandcastle may see, and without these treehouse
+ * cli.ts later strips process.env down to what aos keeps, and without these treehouse
  * would still find the user's own settings. New aos leases pass `--root` explicitly, which overrides
  * TREEHOUSE_ROOT, so they come from aos's own pool; only worktrees leased before that existed are
  * still looked up in the user's default pool.

@@ -18,7 +18,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { hostIds, IMAGE } from "./docker.ts";
+import { PROXY_ENV_NAMES, type Mount } from "./container.ts";
+import { dockerSelectionArgs, hostIds, IMAGE } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { withFileLock } from "./fsutil.ts";
 import { type GitResult, spawnGit, spawnGitAsync } from "./git.ts";
@@ -171,12 +172,6 @@ export function createSessionGitDir(options: CreateSessionGitDirOptions): void {
   }
 }
 
-export interface Mount {
-  readonly hostPath: string;
-  readonly sandboxPath: string;
-  readonly readonly?: boolean;
-}
-
 /**
  * Every container mount a worktree session needs for git: the worktree folder, the read-only `.git` file over
  * its own, the session's git directory, the repository's object stores read-only at their host paths (where
@@ -193,20 +188,6 @@ export function sessionGitMounts(commonDir: string, session: SessionGit, worktre
     ...stores.map((hostPath) => ({ hostPath, sandboxPath: hostPath, readonly: true })),
     { hostPath: commonDir, sandboxPath: HOST_GIT_MOUNT, readonly: true },
   ];
-}
-
-/**
- * An empty repository with one commit, for Sandcastle to use as its working directory. Sandcastle mounts its
- * `cwd` and that directory's `.git` read-write and runs its own host git in it, so it must never be a
- * project's checkout. One is made per launch and removed with it.
- */
-export function createAnchorRepo(dir: string): string {
-  mkdirSync(dir, { recursive: true });
-  const init = spawnGit(["init", "-q", "--template=", dir]);
-  if (init.status !== 0) throw new AosError(`git init ${dir} failed: ${init.stderr.trim()}`);
-  const commit = spawnGit(["-C", dir, "-c", "user.name=aos", "-c", "user.email=aos@localhost", "commit", "-q", "--allow-empty", "-m", "aos anchor"]);
-  if (commit.status !== 0) throw new AosError(`Could not create the anchor repository ${dir}: ${commit.stderr.trim()}`);
-  return dir;
 }
 
 /** Removes a session's git directory. rmSync never follows the symlinks an agent may have left inside it. */
@@ -294,7 +275,7 @@ interface CommandResult {
 
 function runDocker(args: readonly string[], timeoutMs: number): Promise<CommandResult> {
   return new Promise((resolvePromise) => {
-    const child = spawn(DOCKER_CMD, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(DOCKER_CMD, [...dockerSelectionArgs(), ...args], { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
@@ -354,6 +335,9 @@ export async function importSessionBranch(options: ImportOptions): Promise<Impor
     const bundle = await runDocker(
       [
         "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        // Same suppression as session containers: the Docker CLI must not inject its configured
+        // proxies (credentials included) into this container's configuration either.
+        ...PROXY_ENV_NAMES.flatMap((name) => ["--env", `${name}=`]),
         "--user", `${uid}:${gid}`, ...mounts, "-v", `${out}:/out`, "--entrypoint", "/usr/bin/git", IMAGE,
         "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
         "--git-dir", session.gitDir, "bundle", "create", "/out/session.bundle", `refs/heads/${branch}`, `^${hostTip}`,
