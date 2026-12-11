@@ -1,15 +1,20 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, isAgentName, type AgentSpec } from "./agents.ts";
-import { AGENTS_LABEL, buildImage, CONTEXT_HASH_LABEL, contextHash, DOCKER_CONTEXT_DIR, imageConfig, imageProblem, IMAGE, parseAgentsLabel, type HostIds, type ImageConfig } from "./docker.ts";
+import { acquireImageBuildLock, AGENTS_LABEL, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, imageProblem, IMAGE, isImageBuildLockHeld, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
 import { generateDockerfile, TEMPLATE_FILE } from "./dockerfile.ts";
 import { AosError } from "./errors.ts";
-import { readAgentPins } from "./imageUpdate.ts";
+import { readAgentPins, recoverInterruptedPinUpdate } from "./imageUpdate.ts";
 
 const IMAGE_USAGE = "Usage: aos image build [--agents=<list>] [docker build args] | aos image update [--check] [--yes]";
 
-function readTemplate(): string {
-  return readFileSync(join(DOCKER_CONTEXT_DIR, TEMPLATE_FILE), "utf8");
+function readTemplate(dockerDir: string = DOCKER_CONTEXT_DIR): string {
+  const path = join(dockerDir, TEMPLATE_FILE);
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    throw new AosError(`${path} is missing or unreadable (${(error as Error).message}).`);
+  }
 }
 
 /** The selected specs in registry order. Unknown names throw (agentSpec). */
@@ -19,14 +24,14 @@ export function specsFor(names: readonly string[]): AgentSpec[] {
 }
 
 /** The generated Dockerfile for these agents, from docker/Dockerfile.template and docker/agents.lock.json. */
-export function dockerfileFor(names: readonly string[]): string {
-  return generateDockerfile(readTemplate(), specsFor(names), readAgentPins(), DOCKER_CONTEXT_DIR);
+export function dockerfileFor(names: readonly string[], dockerDir: string = DOCKER_CONTEXT_DIR): string {
+  return generateDockerfile(readTemplate(dockerDir), specsFor(names), readAgentPins(dockerDir), dockerDir);
 }
 
 /** The context hash an image with these agents must carry, or undefined when a name is unknown. */
-export function expectedImageHash(names: readonly string[]): string | undefined {
+export function expectedImageHash(names: readonly string[], dockerDir: string = DOCKER_CONTEXT_DIR): string | undefined {
   if (names.some((name) => !isAgentName(name))) return undefined;
-  return contextHash(dockerfileFor(names));
+  return contextHash(dockerfileFor(names, dockerDir), dockerDir);
 }
 
 /** The labels `aos image build` stamps: aos.context-hash and aos.agents. Tests use it for fake images. */
@@ -53,20 +58,42 @@ export function missingAgentProblem(imageAgents: readonly string[], spec: AgentS
   return `Agent ${spec.name} is not in image ${IMAGE} (it has: ${imageAgents.join(", ")}). Run "${addAgentCommand(imageAgents, spec.name)}" to add it.`;
 }
 
-/** Checks the image like the old assertImageMatchesHost, then (when `spec` is given) that the agent is in it. */
-export function assertImageReady(ids: HostIds, spec?: AgentSpec): ImageConfig {
-  const config = imageConfig();
-  const problem = imageProblem(config, ids, expectedImageHash);
+export interface ReadyImage {
+  readonly config: ImageConfig;
+  /** The validated image's immutable ID: run this, not the mutable tag. */
+  readonly id: string;
+}
+
+/**
+ * Checks the image like the old assertImageMatchesHost, then (when `spec` is given) that the agent
+ * is in it. Reads the ID and config in one inspect and returns the ID, so callers can run the exact
+ * image that was validated.
+ */
+export function assertImageReady(ids: HostIds, spec?: AgentSpec): ReadyImage {
+  const inspected = imageInspection();
+  const problem = imageProblem(inspected?.config, ids, expectedImageHash);
   if (problem) throw new AosError(problem);
-  if (spec && config) {
+  const config = inspected!.config;
+  if (spec) {
     const agents = parseAgentsLabel(config.Labels?.[AGENTS_LABEL]) ?? [];
     const missing = missingAgentProblem(agents, spec);
     if (missing) throw new AosError(missing);
   }
-  return config!;
+  return { config, id: inspected!.id };
 }
 
-/** Splits `aos image build` args into the --agents value and the docker build args. */
+/** Refuses to start when the validated image ID is no longer present (e.g. the tag was rebuilt and the old image pruned). */
+export function assertImageStillAvailable(ready: ReadyImage): void {
+  if (!imagePresent(ready.id)) {
+    throw new AosError(`Image ${IMAGE} (${ready.id}) is no longer available; it was validated a moment ago but has since been removed. Run "aos image build" and launch again.`);
+  }
+}
+
+/**
+ * Splits `aos image build` args into the --agents value and the docker build args. Docker options
+ * are allowlisted (see assertAllowedDockerBuildArgs): anything that could replace aos's
+ * Dockerfile, contexts, labels, tag or stages is refused here, before any build starts.
+ */
 export function parseImageBuildArgs(args: readonly string[]): { readonly agents: string | undefined; readonly dockerArgs: string[] } {
   let agents: string | undefined;
   const dockerArgs: string[] = [];
@@ -77,12 +104,11 @@ export function parseImageBuildArgs(args: readonly string[]): { readonly agents:
       if (agents === "") throw new AosError(IMAGE_USAGE);
     } else if (arg === "--agents") {
       throw new AosError(IMAGE_USAGE);
-    } else if (arg === "-f" || arg === "--file" || arg.startsWith("-f=") || arg.startsWith("--file=")) {
-      throw new AosError("aos generates the Dockerfile from docker/Dockerfile.template, so -f/--file is not supported.");
     } else {
       dockerArgs.push(arg);
     }
   }
+  assertAllowedDockerBuildArgs(dockerArgs);
   return { agents, dockerArgs };
 }
 
@@ -130,12 +156,39 @@ export function resolveImageAgents(
   return { specs: AGENT_SPECS.filter((spec) => names.includes(spec.name)), dropped };
 }
 
-/** Generates the Dockerfile, stamps the labels, and runs docker build. Returns docker's exit status. */
-export function buildAgentImage(ids: HostIds, specs: readonly AgentSpec[], dockerArgs: readonly string[]): number {
-  const dockerfile = generateDockerfile(readTemplate(), specs, readAgentPins(), DOCKER_CONTEXT_DIR);
-  const labels: Record<string, string> = {
-    [CONTEXT_HASH_LABEL]: contextHash(dockerfile),
-    [AGENTS_LABEL]: specs.map((spec) => spec.name).join(","),
-  };
-  return buildImage(ids, dockerfile, labels, dockerArgs);
+/**
+ * Generates the Dockerfile, stamps the labels, and runs docker build under the image-build lock
+ * (one pin snapshot for the whole build; plain builds serialize against updates). On success it
+ * verifies the tag now carries exactly these labels before reporting success. Returns docker's
+ * exit status.
+ */
+export async function buildAgentImage(
+  ids: HostIds,
+  specs: readonly AgentSpec[],
+  dockerArgs: readonly string[],
+  signal?: AbortSignal,
+): Promise<number> {
+  const outermost = !isImageBuildLockHeld();
+  acquireImageBuildLock();
+  try {
+    // A plain build supersedes an interrupted update's journal; an update calling us from inside
+    // its lock wrote that journal itself and must keep it until publication.
+    if (outermost) recoverInterruptedPinUpdate();
+    const dockerfile = generateDockerfile(readTemplate(), specs, readAgentPins(), DOCKER_CONTEXT_DIR);
+    const labels: Record<string, string> = {
+      [CONTEXT_HASH_LABEL]: contextHash(dockerfile),
+      [AGENTS_LABEL]: specs.map((spec) => spec.name).join(","),
+    };
+    const status = await buildImage(ids, dockerfile, labels, dockerArgs, signal);
+    if (status !== 0) return status;
+    const config = imageConfig();
+    if (config?.Labels?.[CONTEXT_HASH_LABEL] !== labels[CONTEXT_HASH_LABEL] || config?.Labels?.[AGENTS_LABEL] !== labels[AGENTS_LABEL]) {
+      throw new AosError(
+        `Image ${IMAGE} was built but does not carry the expected labels (${AGENTS_LABEL}=${labels[AGENTS_LABEL]}, ${CONTEXT_HASH_LABEL}=${labels[CONTEXT_HASH_LABEL]}); another process may have replaced it. Run "aos image build" again.`,
+      );
+    }
+    return 0;
+  } finally {
+    releaseImageBuildLock();
+  }
 }

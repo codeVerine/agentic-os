@@ -2,7 +2,7 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_NAMES, type AgentName, type AgentSpec, isAgentName } from "./agents.ts";
 import { AosError } from "./errors.ts";
-import { assertPrivate, ensurePrivateDir, writePrivateFileAtomic } from "./fsutil.ts";
+import { assertPrivate, ensurePrivateDir, readTextFileInside, writePrivateFileAtomic } from "./fsutil.ts";
 
 /**
  * Parsed secrets env file. Top-level keys reach every agent that lists the key
@@ -165,13 +165,18 @@ export function ensureSecretsEnvFile(path: string): boolean {
  * empty ("{}") on first start, so a file only counts once it holds an entry.
  */
 export function missingLoginFiles(spec: AgentSpec, agentDir: string): string[] {
-  return spec.loginFiles.filter((file) => !holdsCredentials(join(agentDir, file)));
+  return spec.loginFiles.filter((file) => !holdsCredentials(agentDir, file));
 }
 
-function holdsCredentials(path: string): boolean {
+function holdsCredentials(agentDir: string, file: string): boolean {
+  // Login files sit in agent-writable state: read without following symlinks and without blocking
+  // on a fifo, and treat anything unreadable or not a regular JSON object as "no login", so a
+  // planted fifo or symlink cannot hang or redirect this host check.
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return typeof parsed === "object" && parsed !== null && Object.keys(parsed).length > 0;
+    const text = readTextFileInside(agentDir, join(agentDir, file));
+    if (text === undefined) return false;
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) && Object.keys(parsed).length > 0;
   } catch {
     return false;
   }
