@@ -1,9 +1,12 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { constants as signalConstants } from "node:os";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AosError } from "./errors.ts";
+import { acquireSyncFileLock } from "./fsutil.ts";
 
 export const IMAGE = "aos-dev:local";
 /** Home directory of the image's agent user, where agent state and project mounts are placed. */
@@ -121,6 +124,86 @@ export function imageConfig(image = IMAGE): ImageConfig | undefined {
   return result.ok ? (JSON.parse(result.stdout) as ImageConfig) : undefined;
 }
 
+export interface ImageInspection {
+  /** Immutable image ID (`sha256:...`), safe to run even if the tag is later moved. */
+  readonly id: string;
+  readonly config: ImageConfig;
+}
+
+/**
+ * The image's ID and configuration from one inspect call, so a launch can validate one image and
+ * then run that same image by ID even if a concurrent build moves the tag in between.
+ */
+export function imageInspection(image = IMAGE): ImageInspection | undefined {
+  const result = dockerSync(["image", "inspect", image, "--format", "{{json .}}"]);
+  if (!result.ok) return undefined;
+  try {
+    const parsed = JSON.parse(result.stdout) as { Id?: unknown; Config?: ImageConfig };
+    return typeof parsed.Id === "string" && parsed.Id !== "" ? { id: parsed.Id, config: parsed.Config ?? {} } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether an image ID is still present locally. */
+export function imagePresent(id: string): boolean {
+  const result = dockerSync(["image", "inspect", id, "--format", "{{.Id}}"]);
+  return result.ok && result.stdout.trim() === id;
+}
+
+/** Lock file serializing every writer of the local image tag, per docker/ checkout, in the temp dir. */
+export function imageBuildLockPath(): string {
+  const key = createHash("sha256").update(DOCKER_CONTEXT_DIR).digest("hex").slice(0, 16);
+  return join(tmpdir(), `aos-image-build-${key}.lock`);
+}
+
+let imageBuildLockRelease: (() => void) | undefined;
+let imageBuildLockDepth = 0;
+
+/** Acquires the image-build lock (reentrant within this process, so an update can build inside it). */
+export function acquireImageBuildLock(timeoutMs: number = 30 * 60_000): void {
+  if (imageBuildLockDepth > 0) {
+    imageBuildLockDepth++;
+    return;
+  }
+  imageBuildLockRelease = acquireSyncFileLock(imageBuildLockPath(), timeoutMs);
+  imageBuildLockDepth = 1;
+}
+
+export function isImageBuildLockHeld(): boolean {
+  return imageBuildLockDepth > 0;
+}
+
+export function releaseImageBuildLock(): void {
+  if (imageBuildLockDepth === 0) return;
+  imageBuildLockDepth--;
+  if (imageBuildLockDepth === 0) {
+    imageBuildLockRelease?.();
+    imageBuildLockRelease = undefined;
+  }
+}
+
+const ALLOWED_PROGRESS = new Set(["auto", "plain", "tty"]);
+/** The docker build options a user may add: none may replace aos's Dockerfile, contexts, labels, tag or stages. */
+export function assertAllowedDockerBuildArgs(args: readonly string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--progress") {
+      const value = args[++i];
+      if (value === undefined || !ALLOWED_PROGRESS.has(value)) throw new AosError(`--progress needs a value (auto, plain or tty).`);
+      continue;
+    }
+    if (arg.startsWith("--progress=")) {
+      if (!ALLOWED_PROGRESS.has(arg.slice("--progress=".length))) throw new AosError(`--progress needs a value (auto, plain or tty).`);
+      continue;
+    }
+    if (arg === "--no-cache" || arg === "--pull" || arg === "-q" || arg === "--quiet") continue;
+    throw new AosError(
+      `aos image build does not allow docker build option "${arg}": aos controls the Dockerfile, build contexts, labels, image tag and stages. Allowed docker build options: --no-cache, --pull, -q/--quiet, --progress=<auto|plain|tty>.`,
+    );
+  }
+}
+
 /** Why the image cannot be used, with the fix, or undefined when it matches this host and aos version. */
 export function imageProblem(
   config: ImageConfig | undefined,
@@ -147,28 +230,59 @@ export function imageProblem(
   return undefined;
 }
 
-export function buildImage(ids: HostIds, dockerfile: string, labels: Readonly<Record<string, string>>, extraArgs: readonly string[]): number {
-  const result = spawnSync(
-    "docker",
-    [
-      ...dockerSelection().args,
-      "build",
-      "--build-arg",
-      `AGENT_UID=${ids.uid}`,
-      "--build-arg",
-      `AGENT_GID=${ids.gid}`,
-      ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
-      "-t",
-      IMAGE,
-      "-f",
-      "-",
-      ...extraArgs,
-      DOCKER_CONTEXT_DIR,
-    ],
-    { stdio: ["pipe", "inherit", "inherit"], input: dockerfile },
-  );
-  if (result.error) throw new AosError(`docker build failed to start: ${result.error.message}`);
-  return result.status ?? 1;
+/**
+ * Runs docker build with the generated Dockerfile on stdin. Async, so signal handlers can run
+ * (and abort the build) while it runs; `signal` aborting kills the docker child. Extra args are
+ * re-checked here, so no caller can smuggle in an option that replaces aos's inputs or output.
+ */
+export async function buildImage(
+  ids: HostIds,
+  dockerfile: string,
+  labels: Readonly<Record<string, string>>,
+  extraArgs: readonly string[],
+  signal?: AbortSignal,
+): Promise<number> {
+  assertAllowedDockerBuildArgs(extraArgs);
+  const args = [
+    ...dockerSelection().args,
+    "build",
+    "--build-arg",
+    `AGENT_UID=${ids.uid}`,
+    "--build-arg",
+    `AGENT_GID=${ids.gid}`,
+    ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
+    "-t",
+    IMAGE,
+    "-f",
+    "-",
+    ...extraArgs,
+    DOCKER_CONTEXT_DIR,
+  ];
+  return await new Promise<number>((resolve, reject) => {
+    const child = spawn("docker", args, { stdio: ["pipe", "inherit", "inherit"] });
+    let aborted = signal?.aborted ?? false;
+    const onAbort = (): void => {
+      aborted = true;
+      child.kill("SIGTERM");
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = (): void => signal?.removeEventListener("abort", onAbort);
+    child.stdin.on("error", () => {
+      // The "error" handler below reports a failed start; a broken pipe while writing is its echo.
+    });
+    child.on("error", (error) => {
+      cleanup();
+      reject(new AosError(`docker build failed to start: ${error.message}`));
+    });
+    child.on("close", (code, killedBy) => {
+      cleanup();
+      if (aborted) resolve(1);
+      else if (code !== null) resolve(code);
+      else resolve(128 + (killedBy ? (signalConstants.signals[killedBy] ?? 1) : 1));
+    });
+    child.stdin.end(dockerfile);
+  });
 }
 
 /** Label on every container aos starts for a launch, holding that launch's random id. */

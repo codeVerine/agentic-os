@@ -19,6 +19,7 @@ import { AosError } from "./errors.ts";
 import { githubSetup } from "./github.ts";
 import type { AosPaths } from "./paths.ts";
 import { EMPTY_SECRETS, missingLoginFiles, readSecretsEnv, type SecretsEnv, selectAgentEnv, unroutedKeys } from "./secrets.ts";
+import { readTextFileInside } from "./fsutil.ts";
 import { guardConfigPath, guardFileIntact } from "./guard.ts";
 import { describeTuning, sandboxTuning } from "./hardening.ts";
 import { isSupportedTreehouseVersion, resolveTreehouseCmd, TREEHOUSE_MIN_VERSION, TREEHOUSE_PINNED_VERSION, treehouseLocation, treehouseVersion } from "./treehouse.ts";
@@ -146,9 +147,30 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
     const loggedIn = missingLoginFiles(spec, agentDir).length === 0;
     const keys = Object.keys(selectAgentEnv(spec, secrets));
     const parts = [loggedIn ? "login saved" : "no login", keys.length > 0 ? `keys ${keys.join(", ")}` : "no keys"];
-    const ready = loggedIn || keys.length > 0;
-    report(ready ? "ok" : "warn", name, ready ? parts.join("; ") : `${parts.join("; ")}: run "aos secrets login ${name}" or add a key to ${paths.secretsEnv}`);
+    // Antigravity ignores GEMINI_API_KEY unless settings.json selects the Gemini provider, so a
+    // key alone (or a base URL alone) is configured, not usable: only a saved login, or the key
+    // with the provider setting, counts as ready.
+    const agyKeyUsable = name === "agy" && !loggedIn && keys.includes("GEMINI_API_KEY") && agyUsesGeminiKey(agentDir);
+    const ready = loggedIn || (name === "agy" ? agyKeyUsable : keys.length > 0);
+    const hint =
+      name === "agy" && !loggedIn && keys.length > 0 && !agyKeyUsable
+        ? `set "modelProvider": "gemini" in ${join(agentDir, "antigravity-cli", "settings.json")} or run "aos secrets login agy"`
+        : `run "aos secrets login ${name}" or add a key to ${paths.secretsEnv}`;
+    report(ready ? "ok" : "warn", name, ready ? parts.join("; ") : `${parts.join("; ")}: ${hint}`);
   }
 
   return failed ? 1 : 0;
+}
+
+/** Whether agy's settings select the Gemini API-key provider (`"modelProvider": "gemini"`). */
+function agyUsesGeminiKey(agentDir: string): boolean {
+  try {
+    const dir = join(agentDir, "antigravity-cli");
+    const text = readTextFileInside(dir, join(dir, "settings.json"));
+    if (text === undefined) return false;
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && (parsed as Record<string, unknown>).modelProvider === "gemini";
+  } catch {
+    return false;
+  }
 }

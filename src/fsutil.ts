@@ -93,6 +93,72 @@ function lockOwner(lockPath: string): string | undefined {
  * has stopped, and it is only released by the holder that wrote it, so a holder whose lock was broken
  * never removes its successor's.
  */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Acquires an exclusive lock file at `lockPath` synchronously, returning its release function. For
+ * short read-modify-write sections and for the (long, synchronous-looking) image build: the holder
+ * is identified by pid, so a lock left by a killed process is taken over instead of blocking forever,
+ * and no renewal is needed while a build runs. Waits by polling without letting the event loop run.
+ */
+export function acquireSyncFileLock(lockPath: string, timeoutMs: number = LOCK_TIMEOUT_MS): () => void {
+  const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      writeFileSync(lockPath, token, { flag: "wx", mode: 0o600 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let owner = "";
+      try {
+        owner = readFileSync(lockPath, "utf8");
+      } catch {
+        // The holder released it between the failed create and the read; try again at once.
+        continue;
+      }
+      const pid = Number(owner.split(" ")[0]);
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid)) {
+        try {
+          if (readFileSync(lockPath, "utf8") === owner) rmSync(lockPath, { force: true });
+        } catch {
+          // A successor took it first; the next round waits on theirs.
+        }
+        continue;
+      }
+      if (Date.now() > deadline) throw new AosError(`Timed out waiting for another aos process to release ${lockPath}.`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_POLL_MS);
+    }
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      if (readFileSync(lockPath, "utf8") === token) rmSync(lockPath, { force: true });
+    } catch {
+      // Already gone, or replaced by a successor after we were taken for dead: never remove theirs.
+    }
+  };
+}
+
+/** Runs `run` under `acquireSyncFileLock`, releasing it afterwards whatever `run` does. */
+export function withSyncFileLock<T>(lockPath: string, run: () => T, timeoutMs?: number): T {
+  const release = acquireSyncFileLock(lockPath, timeoutMs);
+  try {
+    return run();
+  } finally {
+    release();
+  }
+}
+
 export async function withFileLock<T>(lockPath: string, run: () => Promise<T>, staleMs: number = LOCK_STALE_MS): Promise<T> {
   const owner = randomBytes(16).toString("hex");
   const deadline = Date.now() + LOCK_TIMEOUT_MS;

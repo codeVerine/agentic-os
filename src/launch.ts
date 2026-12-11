@@ -18,7 +18,7 @@ import {
 } from "./container.ts";
 import { applyDefaults } from "./defaults.ts";
 import { hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
-import { assertImageReady } from "./image.ts";
+import { assertImageReady, assertImageStillAvailable } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { gitOrEmpty, safeDirectoryEnv } from "./git.ts";
@@ -81,7 +81,8 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   assertCommittedGitRepo(project);
   assertInitialised(paths);
   const ids = hostIds();
-  const image = assertImageReady(ids, spec);
+  const ready = assertImageReady(ids, spec);
+  const image = ready.config;
   const toolchain = image.Labels?.["aos.npm-toolchain"];
   if (!toolchain || !/^linux-(?:amd64|arm64)-bookworm-node\d+\.\d+\.\d+$/.test(toolchain)) {
     throw new AosError(`Image ${IMAGE} has no valid aos.npm-toolchain label. Run "aos image build" again.`);
@@ -295,10 +296,11 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
         : undefined;
     const worktreeId = target.session?.id ?? target.freshLease?.id;
+    assertImageStillAvailable(ready);
     startContainer({
       launchId,
       name: containerName,
-      image: IMAGE,
+      image: ready.id,
       ids,
       workdir: sandboxProjectRoot,
       mounts,

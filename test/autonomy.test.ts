@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -163,6 +164,43 @@ describe("addJsonListEntry", () => {
     symlinkSync(target, join(linkRoot, "settings.json"));
     await assert.rejects(addJsonListEntry(linkRoot, "settings.json", "trustedWorkspaces", "/x"), /symlink/);
     assert.equal(readFileSync(target, "utf8"), "{}");
+  });
+});
+
+describe("concurrent first launches", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aos-concurrent-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("two launches starting with no settings file keep both trust entries and the defaults", async () => {
+    // Regression: defaults and trust writes used different locks, so one launch could overwrite
+    // the other's trust entry from a stale snapshot. Both children write defaults, pause, then
+    // trust; under one shared lock both entries survive.
+    const root = join(dir, "concurrent");
+    mkdirSync(join(root, "antigravity-cli"), { recursive: true });
+    const defaultsUrl = new URL("../src/defaults.ts", import.meta.url).href;
+    const trustUrl = new URL("../src/trust.ts", import.meta.url).href;
+    const script = [
+      `import { applyDefaults } from ${JSON.stringify(defaultsUrl)};`,
+      `import { addJsonListEntry } from ${JSON.stringify(trustUrl)};`,
+      `import { join } from "node:path";`,
+      `const root = process.env.AOS_TEST_ROOT;`,
+      `applyDefaults(root, { file: "antigravity-cli/settings.json", values: { toolPermission: "always-proceed", agentMode: "accept-edits" } });`,
+      `await new Promise((r) => setTimeout(r, Number(process.env.AOS_TEST_DELAY)));`,
+      `await addJsonListEntry(join(root, "antigravity-cli"), "settings.json", "trustedWorkspaces", process.env.AOS_TEST_PROJECT);`,
+    ].join("\n");
+    const launch = (project: string, delay: string): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+          env: { ...process.env, AOS_TEST_ROOT: root, AOS_TEST_PROJECT: project, AOS_TEST_DELAY: delay },
+          stdio: "inherit",
+        });
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`launch child exited ${code}`))));
+      });
+    await Promise.all([launch("/home/agent/projects/a", "300"), launch("/home/agent/projects/b", "0")]);
+    const settings = JSON.parse(readFileSync(join(root, "antigravity-cli", "settings.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(settings.toolPermission, "always-proceed");
+    assert.equal(settings.agentMode, "accept-edits");
+    assert.deepEqual([...(settings.trustedWorkspaces as string[])].sort(), ["/home/agent/projects/a", "/home/agent/projects/b"]);
   });
 });
 

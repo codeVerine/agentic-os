@@ -23,13 +23,11 @@ describe("generateDockerfile", () => {
     assert.ok(!out.includes("agent-agy"));
     assert.ok(!out.includes("agent-command-code"));
     assert.equal((out.match(/ln -s \/opt\/aos\/agents\//g) ?? []).length, 4);
-    for (const pinned of [
-      "@anthropic-ai/claude-code@2.1.283",
-      "@openai/codex@0.158.0",
-      "opencode-ai@1.18.33",
-      "@earendil-works/pi-coding-agent@0.87.1",
-    ]) {
-      assert.ok(out.includes(pinned), pinned);
+    // Derived from the real lock file: a pin-only update must not break this test.
+    for (const spec of defaults) {
+      const pin = pins.get(spec.name)!;
+      const pkg = spec.image.install.kind === "npm" ? spec.image.install.package : "";
+      assert.ok(out.includes(`${pkg}@${pin.version}`), `${pkg}@${pin.version}`);
     }
   });
 
@@ -68,10 +66,14 @@ describe("generateDockerfile", () => {
 
   test("with agy: the archive stage carries both arches, the checksum check and the install", () => {
     const out = generateDockerfile(template, specsFor(["agy"]), pins, DOCKER_CONTEXT_DIR);
+    const agyPin = pins.get("agy")!;
+    assert.ok(agyPin && "artifacts" in agyPin);
+    const artifacts = agyPin && "artifacts" in agyPin ? agyPin.artifacts : { amd64: { url: "", sha512: "" }, arm64: { url: "", sha512: "" } };
     assert.ok(out.includes("FROM base AS agent-agy"));
-    assert.ok(out.includes("amd64) url='https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/linux-x64/cli_linux_x64.tar.gz'"));
-    assert.ok(out.includes("c1a8daa2fba8a7e03d2281c524bf48ff8f76d83d8f91b8dda24d9638b913eed3c98a83bc7b2d3e46ca285ce908bc363ac0d04332a37b53ffa24bab989f892c26"));
-    assert.ok(out.includes("040fbdca9f8baac95744e03d5861229745861d694ef59c5c52d24b9fc430e31f99f3a355debac8692dde8a9f260e2a85842c9611d0df4dc52cf92149b3ec1b3b"));
+    assert.ok(out.includes(`amd64) url='${artifacts.amd64.url}'`));
+    assert.ok(out.includes(`arm64) url='${artifacts.arm64.url}'`));
+    assert.ok(out.includes(artifacts.amd64.sha512));
+    assert.ok(out.includes(artifacts.arm64.sha512));
     assert.ok(out.includes('echo "$sha512  /tmp/agent/archive.tar.gz" | sha512sum -c -'));
     assert.ok(out.includes("install -m 0755 '/tmp/agent/antigravity' /opt/aos/agents/agy/bin/agy"));
     assert.ok(out.includes("/home/agent/.gemini"));
@@ -81,7 +83,7 @@ describe("generateDockerfile", () => {
 
   test("with command-code: pinned package, cmd test and update switch", () => {
     const out = generateDockerfile(template, specsFor(["command-code"]), pins, DOCKER_CONTEXT_DIR);
-    assert.ok(out.includes("npm install -g --prefix /opt/aos/agents/command-code --no-fund --no-audit --no-update-notifier command-code@1.96.1"));
+    assert.ok(out.includes(`npm install -g --prefix /opt/aos/agents/command-code --no-fund --no-audit --no-update-notifier command-code@${pins.get("command-code")!.version}`));
     assert.ok(out.includes("test -x /opt/aos/agents/command-code/bin/cmd"));
     assert.ok(out.includes("COMMANDCODE_SKIP_UPDATES=1"));
   });

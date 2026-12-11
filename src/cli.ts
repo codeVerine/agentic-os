@@ -153,7 +153,7 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 }
 
-function imageBuild(args: readonly string[]): number {
+async function imageBuild(args: readonly string[]): Promise<number> {
   const { agents: requested, dockerArgs } = parseImageBuildArgs(args);
   const current = parseAgentsLabel(imageConfig()?.Labels?.[AGENTS_LABEL]);
   const { specs, dropped } = resolveImageAgents(requested, current);
@@ -161,7 +161,7 @@ function imageBuild(args: readonly string[]): number {
     console.error(`aos: the current image has agent "${name}", which this aos does not know; leaving it out.`);
   }
   console.error(`aos: building ${IMAGE} with agents: ${specs.map((spec) => spec.name).join(", ")}`);
-  return buildAgentImage(hostIds(), specs, dockerArgs);
+  return await buildAgentImage(hostIds(), specs, dockerArgs);
 }
 
 async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv): Promise<number> {
@@ -183,7 +183,7 @@ async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv):
   }
   const current = parseAgentsLabel(imageConfig()?.Labels?.[AGENTS_LABEL]);
   const { specs } = resolveImageAgents(undefined, current);
-  return updateAgentPins(updates, () => buildAgentImage(hostIds(), specs, []));
+  return await updateAgentPins(updates, (signal) => buildAgentImage(hostIds(), specs, [], signal));
 }
 
 try {

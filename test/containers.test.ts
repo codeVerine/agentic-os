@@ -28,7 +28,9 @@ import {
 import { dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
 import { imageLabels } from "../src/image.ts";
 import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
-import { AGENT_SPECS } from "../src/agents.ts";
+import { AGENT_NAMES, AGENT_SPECS, agentSpec } from "../src/agents.ts";
+import { runDoctor } from "../src/doctor.ts";
+import { assertImageReady } from "../src/image.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
 import { initCommittedRepo } from "./helpers.ts";
@@ -63,7 +65,12 @@ case "$1" in
       esac
     done
     exit $status ;;
-  image) printf '%s' "$FAKE_DOCKER_IMAGE_CONFIG" ;;
+  image) case "$*" in
+    *"{{.Id}}"*) if [ -n "$FAKE_DOCKER_IMAGE_GONE" ]; then exit 1; fi; printf '%s' "\${FAKE_DOCKER_IMAGE_ID:-sha256:fakeimageid}" ;;
+    *"{{json .}}"*) printf '{"Id":"%s","Config":%s}' "\${FAKE_DOCKER_IMAGE_ID:-sha256:fakeimageid}" "$FAKE_DOCKER_IMAGE_CONFIG" ;;
+    *) printf '%s' "$FAKE_DOCKER_IMAGE_CONFIG" ;;
+  esac ;;
+  version) printf '27.0.0' ;;
 esac
 `,
 );
@@ -90,6 +97,8 @@ beforeEach(() => {
   delete process.env.FAKE_DOCKER_CONTEXT_HOST;
   delete process.env.DOCKER_CONTEXT;
   delete process.env.FAKE_DOCKER_IMAGE_CONFIG;
+  delete process.env.FAKE_DOCKER_IMAGE_GONE;
+  delete process.env.FAKE_DOCKER_IMAGE_ID;
   delete process.env.FAKE_DOCKER_RM_FAIL;
   delete process.env.FAKE_DOCKER_EXEC_STATUS;
   delete process.env.FAKE_DOCKER_EXEC_SIGNAL;
@@ -791,6 +800,7 @@ describe("login proxy forwarding", () => {
     assert.equal(log.includes("proxy.example:8080"), false);
     assert.equal(log.includes("login-secret-should-not-pass"), false);
     assert.match(log, /--entrypoint \/bin\/sh/);
+    assert.ok(log.includes("sha256:fakeimageid"), "login runs the validated image by ID, not the mutable tag");
     assert.match(log, /rm -f/);
     assert.equal(/--env HTTP_PROXY(\s|$)/.test(log), false);
     assert.match(log, /read -r line/);
@@ -808,6 +818,69 @@ describe("login proxy forwarding", () => {
     assert.ok(spec);
     assert.throws(() => loginAgent(spec, [], paths, { AOS_PIDS_LIMIT: "1" }), /at least 8/);
     assert.equal(existsSync(paths.run), false);
+  });
+});
+
+describe("validated image identity", () => {
+  test("assertImageReady returns the inspected image ID, and login refuses when that ID is gone", () => {
+    const paths = aosPaths(join(base, "login-gone-root"));
+    mkdirSync(paths.secrets, { recursive: true });
+    writeFileSync(paths.secretsEnv, "ANTHROPIC_API_KEY=x\n", { mode: 0o600 });
+    process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
+      User: `${hostIds().uid}:${hostIds().gid}`,
+      Labels: imageLabels(["claude"]),
+    });
+    const spec = agentSpec("claude");
+    assert.equal(assertImageReady(hostIds(), spec).id, "sha256:fakeimageid");
+    process.env.FAKE_DOCKER_IMAGE_GONE = "1";
+    assert.throws(() => loginAgent(spec, [], paths, {}), /no longer available/);
+    assert.ok(!calls().some((line) => line.startsWith("run")), "no docker run started for a vanished image");
+  });
+});
+
+describe("doctor agent rows", () => {
+  const doctorRoot = (name: string, envText: string, settings?: string): { paths: ReturnType<typeof aosPaths>; lines: () => string[] } => {
+    const paths = aosPaths(join(base, name));
+    mkdirSync(paths.secrets, { recursive: true });
+    chmodSync(paths.secrets, 0o700);
+    writeFileSync(paths.secretsEnv, envText, { mode: 0o600 });
+    if (settings !== undefined) {
+      mkdirSync(join(paths.secrets, "agy", "antigravity-cli"), { recursive: true });
+      writeFileSync(join(paths.secrets, "agy", "antigravity-cli", "settings.json"), settings);
+    }
+    process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
+      User: `${hostIds().uid}:${hostIds().gid}`,
+      Labels: imageLabels([...AGENT_NAMES]),
+    });
+    const captured: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => captured.push(args.join(" "));
+    try {
+      runDoctor(paths);
+    } finally {
+      console.log = original;
+    }
+    return { paths, lines: () => captured };
+  };
+
+  const agyLine = (lines: string[]): string => lines.find((line) => /^\S\s+agy\s/.test(line)) ?? "";
+
+  test("agy with only GEMINI_API_KEY (no provider setting) is not ready", () => {
+    const { lines } = doctorRoot("doctor-agy-keyonly", "GEMINI_API_KEY=gk\n");
+    assert.match(agyLine(lines()), /!\s+agy/);
+    assert.match(agyLine(lines()), /modelProvider/);
+  });
+
+  test("agy with only a base URL is not ready", () => {
+    const { lines } = doctorRoot("doctor-agy-baseonly", "GOOGLE_GEMINI_BASE_URL=https://example.invalid\n");
+    assert.match(agyLine(lines()), /!\s+agy/);
+  });
+
+  test("agy with the key and modelProvider gemini is ready, and doctor completes every row", () => {
+    const { lines } = doctorRoot("doctor-agy-ready", "GEMINI_API_KEY=gk\n", JSON.stringify({ modelProvider: "gemini" }));
+    assert.match(agyLine(lines()), /✓\s+agy/);
+    assert.ok(lines().some((line) => line.includes("image") && line.includes("agents claude")), "image row lists agents");
+    assert.ok(lines().some((line) => line.includes("command-code")), "later agent rows still printed");
   });
 });
 
