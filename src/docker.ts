@@ -89,6 +89,13 @@ export function dockerEndpoint(): string {
 export const CONTEXT_HASH_LABEL = "aos.context-hash";
 export const AGENTS_LABEL = "aos.agents";
 export const AGENT_PINS_FILE = "agents.lock.json";
+/** Hidden writer-lock file sitting beside the pins file it protects (same dir, same installation). */
+export const AGENT_PINS_LOCK_FILE = ".agents.lock.build.lock";
+
+/** The writer-lock path for a docker directory: derived only from the pins file's own directory. */
+export function agentPinsLockPath(dockerDir: string): string {
+  return join(dockerDir, AGENT_PINS_LOCK_FILE);
+}
 
 /**
  * Hash of the files in the image build context, stamped on the image so a stale build is detected.
@@ -155,17 +162,22 @@ let imageBuildLockRelease: (() => void) | undefined;
 let imageBuildLockDepth = 0;
 
 /**
- * Acquires the writer lock at `lockPath` (one fixed file under the AOS root's run state, supplied
- * by the caller), reentrant within this process. Serializes every aos writer of the image tag and
- * pins file on this host, whatever checkout, context, TMPDIR, or daemon a process uses.
+ * Acquires the writer lock at `lockPath` (next to the pins file via `agentPinsLockPath`, so every
+ * process using the same installation serializes whatever its AOS_ROOT, TMPDIR, or Docker
+ * connection), reentrant within this process. An unwritable lock location is a clear AosError.
  */
 export function acquireImageBuildLock(lockPath: string, timeoutMs: number = 30 * 60_000): void {
   if (imageBuildLockDepth > 0) {
     imageBuildLockDepth++;
     return;
   }
-  mkdirSync(dirname(lockPath), { recursive: true });
-  imageBuildLockRelease = acquireSyncFileLock(lockPath, timeoutMs);
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true });
+    imageBuildLockRelease = acquireSyncFileLock(lockPath, timeoutMs);
+  } catch (error) {
+    if (error instanceof AosError) throw error;
+    throw new AosError(`Cannot create the image build lock at ${lockPath} (${(error as Error).message}). The directory next to the pins file must be writable; fix its permissions or lock file and retry.`);
+  }
   imageBuildLockDepth = 1;
 }
 
@@ -220,7 +232,7 @@ export function imageProblem(
     return `Image ${image} has agents this aos does not know (${agents.join(", ")}). Run "aos image build" again.`;
   }
   if (config.Labels?.[CONTEXT_HASH_LABEL] !== expected) {
-    return `Image ${image} was built from a different version of aos's docker/ directory. Run "aos image update" or "aos image build" again.`;
+    return `Image ${image} was built from a different version of aos's docker/ directory. Run "aos image build" again.`;
   }
   return undefined;
 }

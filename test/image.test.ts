@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { agentSpec } from "../src/agents.ts";
-import { acquireImageBuildLock, releaseImageBuildLock } from "../src/docker.ts";
+import { acquireImageBuildLock, agentPinsLockPath, releaseImageBuildLock } from "../src/docker.ts";
 import { AosError } from "../src/errors.ts";
 import { addAgentCommand, expectedImageHash, imageLabels, missingAgentProblem, parseImageBuildArgs, resolveImageAgents } from "../src/image.ts";
 
@@ -99,7 +99,8 @@ describe("resolveImageAgents", () => {
 
 describe("image build lock", () => {
   test("is reentrant in one process, and a second process cannot take it while held", async () => {
-    const lockPath = join(mkdtempSync(join(tmpdir(), "aos-lock-path-")), "image-build.lock");
+    const lockPath = join(mkdtempSync(join(tmpdir(), "aos-lock-path-")), ".agents.lock.build.lock");
+    assert.equal(agentPinsLockPath("/some/docker/dir"), "/some/docker/dir/.agents.lock.build.lock", "lock derives only from the pins directory");
     // Reentrant: an update holding the lock can still build inside it.
     acquireImageBuildLock(lockPath);
     acquireImageBuildLock(lockPath);
