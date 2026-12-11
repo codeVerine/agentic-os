@@ -197,6 +197,9 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
           // As above.
         }
       }
+      // Last, after every resource step: flush diagnostics buffered during a draining
+      // stop. No-op on the normal release() path (the exit guard did not restore).
+      progress.flushAfterCleanup();
     });
     spoolDir = mkdtempSync(join(paths.run, "github-"));
     // The container's watchdog stops it when this heartbeat stops changing, tying its lifetime to

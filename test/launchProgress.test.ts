@@ -137,6 +137,7 @@ describe("launch progress pure parts", () => {
     const afterFinally = body.slice(body.indexOf("} finally {"));
     assert.ok(afterFinally.indexOf("rollbackFreshWorktree") < afterFinally.indexOf("await progress.stop()"), "rollback must finish before spinner stop");
     assert.ok(body.indexOf("progress.say(") > body.indexOf("resolveWorktreeTarget"), "--here warning keeps its original emission point via say()");
+    assert.ok(body.indexOf("rmSync(spoolDir") < body.indexOf("progress.flushAfterCleanup()"), "pending notes flush only after exit cleanup resources");
   });
 
   test("parseProgressMessage accepts valid messages and rejects invalid ones", () => {
@@ -589,7 +590,7 @@ describe("launch progress controller", () => {
         `import { cleanupOnExit } from ${JSON.stringify(exitModule)};`,
         `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
         `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
-        `cleanupOnExit(() => console.error("aos: could not remove the container"));`,
+        `cleanupOnExit(() => { console.error("aos: could not remove the container"); p.flushAfterCleanup(); });`,
         `await new Promise((resolve) => setTimeout(resolve, 400));`,
         `const stopping = p.stop();`,
         `await new Promise((resolve) => setTimeout(resolve, 100));`,
@@ -601,6 +602,49 @@ describe("launch progress controller", () => {
     assert.equal(result.status, 143, result.stderr);
     assert.equal(occurrences(result.stderr, "aos: could not remove the container"), 1, result.stderr);
     assert.equal(occurrences(result.stderr, "aos: pending during drain"), 1, result.stderr);
+  });
+
+  // Regression: the exit guard must not write pending notes before resource cleanup.
+  // The script replaces stderr.write with a recorder before starting progress (simulating
+  // the terminal write call): cleanup must be recorded before any pending-note write,
+  // so a paused/blocking terminal write cannot delay cleanup ahead of it.
+  test("signal during stop: cleanup runs before pending notes are written", () => {
+    const fake = writeFake(
+      "delayed-ack-order.mjs",
+      [
+        `import { writeSync } from "node:fs";`,
+        `import { createInterface } from "node:readline";`,
+        `createInterface({ input: process.stdin }).on("line", (line) => {`,
+        `  if (!line.includes('"stop"')) return;`,
+        `  setTimeout(() => { try { writeSync(3, "stopped\\n"); } catch {} process.exit(0); }, 800);`,
+        `});`,
+        `setInterval(() => {}, 1000);`,
+        ``,
+      ].join("\n"),
+    );
+    const record = join(fakeDir, "order.log");
+    const result = runScript(
+      [
+        `import { appendFileSync, writeFileSync } from "node:fs";`,
+        `import { cleanupOnExit } from ${JSON.stringify(exitModule)};`,
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const record = ${JSON.stringify(record)};`,
+        `writeFileSync(record, "");`,
+        `process.stderr.write = (chunk, enc, cb) => { appendFileSync(record, "W:" + String(chunk)); const done = typeof enc === "function" ? enc : cb; if (typeof done === "function") done(); return true; };`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `cleanupOnExit(() => { appendFileSync(record, "cleanup\\n"); console.error("aos: cleanup ran"); p.flushAfterCleanup(); });`,
+        `await new Promise((resolve) => setTimeout(resolve, 400));`,
+        `const stopping = p.stop();`,
+        `await new Promise((resolve) => setTimeout(resolve, 100));`,
+        `console.error("aos: pending during drain");`,
+        `process.kill(process.pid, "SIGTERM");`,
+        `await stopping;`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 143, result.stderr);
+    const order = readFileSync(record, "utf8");
+    assert.ok(order.indexOf("cleanup") < order.indexOf("W:aos: pending during drain"), JSON.stringify(order));
+    assert.equal(occurrences(order, "aos: pending during drain"), 1, order);
   });
 
   // A warning queued ahead of the stop message drains through the child on parent exit.
