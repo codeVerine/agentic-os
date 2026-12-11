@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawnSync, spawn } from "node:child_process";
+import { existsSync, fstatSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 export const LAUNCH_PHASES = ["checks", "image", "state", "worktree", "heartbeat", "github", "mounts", "container", "git", "launch"] as const;
@@ -7,14 +8,15 @@ export type LaunchPhase = (typeof LAUNCH_PHASES)[number];
 
 export type ProgressMessage =
   | { readonly type: "phase"; readonly phase: LaunchPhase }
-  | { readonly type: "note"; readonly stream: "stdout" | "stderr"; readonly text: string };
+  | { readonly type: "note"; readonly stream: "stdout" | "stderr"; readonly text: string; readonly seq?: number }
+  | { readonly type: "stop" };
 
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 export const FRAME_INTERVAL_MS = 100;
 export const MESSAGE_INTERVAL_MS = 3_000;
 /** The child draws nothing until this delay ends, so a launch that fails at once shows no flash. */
 export const START_DELAY_MS = 250;
-/** Time `stop()` waits for the child to clear its line and exit before it kills the child. */
+/** Time `stop()` waits for the child to confirm its final clear before it kills the child. */
 export const STOP_TIMEOUT_MS = 2_000;
 /** Carriage return plus "erase entire line". */
 export const CLEAR_LINE = "\r\x1b[2K";
@@ -52,6 +54,18 @@ export function spinnerLine(state: SpinnerState): string {
   return Array.from(line).length > max ? Array.from(line).slice(0, max).join("") : line;
 }
 
+/**
+ * Erase sequence for a frame drawn `previousLength` code points wide on a terminal now
+ * `columns` wide. A resize can rewrap the old frame onto several rows, and one erase-line
+ * only clears the row the cursor is on, so walk up erasing each row of the old frame.
+ */
+export function frameClearSequence(previousLength: number, columns: number): string {
+  const width = Math.max(1, columns);
+  const rows = previousLength <= 0 ? 1 : Math.ceil(previousLength / width);
+  if (rows <= 1) return CLEAR_LINE;
+  return CLEAR_LINE + "\x1b[1A\r\x1b[2K".repeat(rows - 1);
+}
+
 /** The message for a raw stdin line, or undefined when the line is not a valid ProgressMessage. */
 export function parseProgressMessage(line: string): ProgressMessage | undefined {
   let value: unknown;
@@ -65,12 +79,16 @@ export function parseProgressMessage(line: string): ProgressMessage | undefined 
   if (record.type === "phase" && typeof record.phase === "string" && (LAUNCH_PHASES as readonly string[]).includes(record.phase)) {
     return { type: "phase", phase: record.phase as LaunchPhase };
   }
+  if (record.type === "stop") return { type: "stop" };
   if (
     record.type === "note" &&
     (record.stream === "stdout" || record.stream === "stderr") &&
-    typeof record.text === "string"
+    typeof record.text === "string" &&
+    (record.seq === undefined || (typeof record.seq === "number" && Number.isInteger(record.seq) && record.seq >= 0))
   ) {
-    return { type: "note", stream: record.stream, text: record.text };
+    return record.seq === undefined
+      ? { type: "note", stream: record.stream, text: record.text }
+      : { type: "note", stream: record.stream, text: record.text, seq: record.seq };
   }
   return undefined;
 }
@@ -84,12 +102,45 @@ export function progressEnabled(
   return stdout.isTTY === true && stderr.isTTY === true && env.TERM !== "dumb";
 }
 
+/** Parses `ps -o tpgid=,pgid=` output for one pid; undefined when it is not two numbers. */
+export function parseForegroundPids(output: string): { readonly tpgid: number; readonly pgid: number } | undefined {
+  const parts = output.trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 2) return undefined;
+  const tpgid = Number(parts[0]);
+  const pgid = Number(parts[1]);
+  return Number.isInteger(tpgid) && Number.isInteger(pgid) ? { tpgid, pgid } : undefined;
+}
+
+/** True when two tty device numbers are the same terminal (either unknown counts as same). */
+export function sameTerminalDevice(a: number, b: number): boolean {
+  return a === 0 || b === 0 || a === b;
+}
+
+/**
+ * True only when this process runs in the foreground process group of its terminal and stdout
+ * and stderr are that same terminal. A background launch, or stderr redirected to another
+ * terminal, must not erase rows in a terminal the launch does not own. Fails closed: any
+ * doubt (no ps, unparseable output) means no spinner and unchanged output.
+ */
+export function ownsForegroundTerminal(): boolean {
+  try {
+    if (!sameTerminalDevice(fstatSync(1).rdev, fstatSync(2).rdev)) return false;
+    const result = spawnSync("ps", ["-o", "tpgid=,pgid=", "-p", String(process.pid)], { encoding: "utf8", timeout: 2_000 });
+    if (result.status !== 0 || typeof result.stdout !== "string") return false;
+    const pids = parseForegroundPids(result.stdout);
+    return pids !== undefined && pids.tpgid > 0 && pids.tpgid === pids.pgid;
+  } catch {
+    return false;
+  }
+}
+
 export interface LaunchProgress {
   /** Moves the status line to `phase`. Never throws. A no-op once stopped. */
   phase(phase: LaunchPhase): void;
   /**
-   * Restores direct terminal output, lets the child clear its line, and waits for it to exit.
-   * Idempotent (later calls return the first call's promise). Never rejects.
+   * Lets the child clear its line and confirm it will write nothing more, restores direct
+   * terminal output, then prints anything buffered during the drain. Idempotent (later calls
+   * return the first call's promise). Never rejects, and never waits without a bound.
    */
   stop(): Promise<void>;
 }
@@ -99,6 +150,8 @@ export interface LaunchProgressOptions {
   readonly enabled?: boolean;
   /** The host environment, for the TERM check. Default: process.env. */
   readonly env?: NodeJS.ProcessEnv;
+  /** Overrides the spinner child module; tests use fake children that misbehave on purpose. */
+  readonly spinnerPath?: string;
 }
 
 const SPINNER_MODULE =
@@ -111,15 +164,53 @@ const NOOP_PROGRESS: LaunchProgress = {
   stop: () => Promise.resolve(),
 };
 
+type Write = typeof process.stderr.write;
+
+interface PendingNote {
+  readonly seq: number;
+  readonly stream: "stdout" | "stderr";
+  readonly text: string;
+  readonly done?: () => void;
+}
+
 export function startLaunchProgress(options: LaunchProgressOptions = {}): LaunchProgress {
-  const enabled = options.enabled ?? progressEnabled(process.stdout, process.stderr, options.env ?? process.env);
+  const enabled =
+    options.enabled ?? (progressEnabled(process.stdout, process.stderr, options.env ?? process.env) && ownsForegroundTerminal());
   if (!enabled) return NOOP_PROGRESS;
   try {
-    const child = spawn(process.execPath, [SPINNER_MODULE], { stdio: ["pipe", "inherit", "inherit"], env: {} });
+    // fd 3 is the child's confirmation channel: one "note:<seq>" per printed diagnostic and a
+    // final "stopped" once the child has cleared its line and latched rendering off. The child
+    // inherits stdout/stderr; only confirmations come back through fd 3.
+    const child = spawn(process.execPath, [options.spinnerPath ?? SPINNER_MODULE], {
+      stdio: ["pipe", "inherit", "inherit", "pipe"],
+      env: {},
+    });
+    // The child must never keep an idle parent alive (finding: natural exit without stop()).
+    // Explicit shutdown is still bounded by timers in stop(), which do keep the loop alive.
+    child.unref();
+    const unrefStream = (stream: unknown): void => {
+      (stream as { unref?: () => void } | null)?.unref?.();
+    };
+    unrefStream(child.stdin);
+    const ackStream = child.stdio[3];
+    unrefStream(ackStream);
+
+    const originalStdoutWrite = process.stdout.write;
+    const originalStderrWrite = process.stderr.write;
+    const originalFor = (stream: "stdout" | "stderr"): Write => (stream === "stdout" ? originalStdoutWrite : originalStderrWrite);
+
     let alive = true;
+    let ackReceived = false;
+    let draining = false;
+    let parentCleared = false;
+    let resolveAck: () => void = () => {};
+    const ackPromise = new Promise<void>((resolve) => {
+      resolveAck = resolve;
+    });
     const exited = new Promise<void>((resolve) => {
       const done = (): void => {
         alive = false;
+        onChildGone();
         resolve();
       };
       child.once("exit", done);
@@ -128,6 +219,63 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     child.stdin?.on("error", () => {
       alive = false;
     });
+
+    const pending = new Map<number, PendingNote>();
+    let noteSeq = 0;
+
+    const flushPending = (): void => {
+      for (const note of [...pending.values()]) {
+        pending.delete(note.seq);
+        try {
+          Reflect.apply(originalFor(note.stream), process[note.stream], [note.text]);
+        } catch {
+          // Best effort: the terminal may be gone; the launch must not fail or hang here.
+        }
+        if (note.done) process.nextTick(note.done);
+      }
+    };
+
+    // Unexpected child death is not a confirmed clear: the child may have left a frame on the
+    // row. Clear it once here (this runs as an event, never in an exit listener), then print
+    // anything the child never confirmed. During stop() the stop path owns this instead.
+    const onChildGone = (): void => {
+      if (ackReceived || draining) {
+        if (ackReceived) flushPending();
+        return;
+      }
+      restore();
+      if (!parentCleared) {
+        parentCleared = true;
+        try {
+          Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
+        } catch {
+          // Best effort only.
+        }
+      }
+      flushPending();
+    };
+
+    if (ackStream) {
+      let buffer = "";
+      ackStream.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("utf8");
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line === "stopped") {
+            ackReceived = true;
+            resolveAck();
+          } else if (line.startsWith("note:")) {
+            const seq = Number(line.slice("note:".length));
+            const note = pending.get(seq);
+            if (note) {
+              pending.delete(seq);
+              if (note.done) queueMicrotask(note.done);
+            }
+          }
+        }
+      });
+    }
 
     const exitedWithin = (ms: number): Promise<boolean> =>
       new Promise((resolve) => {
@@ -138,27 +286,72 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
         });
       });
 
-    const send = (message: ProgressMessage): boolean => {
+    const waitAck = (ms: number): Promise<"ack" | "exited" | "timeout"> =>
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve("timeout"), ms);
+        void ackPromise.then(() => {
+          clearTimeout(timer);
+          resolve("ack");
+        });
+        void exited.then(() => {
+          clearTimeout(timer);
+          resolve("exited");
+        });
+      });
+
+    const send = (message: ProgressMessage, onError?: () => void): boolean => {
       if (!alive || child.stdin === null || child.stdin.writableEnded) return false;
       try {
-        child.stdin.write(JSON.stringify(message) + "\n");
+        child.stdin.write(JSON.stringify(message) + "\n", (error) => {
+          if (error) onError?.();
+        });
         return true;
       } catch {
+        onError?.();
         return false;
       }
     };
 
-    const originalStdoutWrite = process.stdout.write;
-    const originalStderrWrite = process.stderr.write;
-    type Write = typeof process.stderr.write;
     const redirect = (stream: "stdout" | "stderr", original: Write): Write =>
       ((chunk: string | Uint8Array, encodingOrCallback?: unknown, callback?: unknown): boolean => {
         const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-        if (!send({ type: "note", stream, text })) {
-          return Reflect.apply(original, process[stream], [chunk, encodingOrCallback, callback]) as boolean;
+        const done =
+          typeof encodingOrCallback === "function"
+            ? (encodingOrCallback as () => void)
+            : typeof callback === "function"
+              ? (callback as () => void)
+              : undefined;
+        const direct = (): boolean =>
+          Reflect.apply(original, process[stream], [chunk, encodingOrCallback, callback]) as boolean;
+        // Once stopping, the child will not print again: buffer in order and print direct
+        // after its final clear (stop() flushes). The write callback fires now; the text is
+        // held in pending, not lost.
+        if (draining || ackReceived) {
+          const seq = ++noteSeq;
+          pending.set(seq, { seq, stream, text });
+          if (done) process.nextTick(done);
+          return true;
         }
-        const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
-        if (typeof done === "function") process.nextTick(done as () => void);
+        if (!alive) return direct();
+        const seq = ++noteSeq;
+        pending.set(seq, { seq, stream, text, done });
+        // A pipe write is not delivery: the child confirms each note on fd 3 after printing.
+        // Until then the note stays pending and is printed direct if the child fails.
+        const delivered = send({ type: "note", stream, text, seq }, () => {
+          const note = pending.get(seq);
+          if (!note) return;
+          pending.delete(seq);
+          try {
+            Reflect.apply(originalFor(stream), process[stream], [text]);
+          } catch {
+            // Best effort.
+          }
+          if (note.done) process.nextTick(note.done);
+        });
+        if (!delivered) {
+          pending.delete(seq);
+          return direct();
+        }
         return true;
       }) as Write;
     process.stdout.write = redirect("stdout", originalStdoutWrite);
@@ -172,47 +365,83 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
       process.stderr.write = originalStderrWrite;
     };
 
-    const killAndClear = (): void => {
+    // Runs before any later exit listener (registered in startLaunchProgress, before
+    // cleanupOnExit). Never writes to the terminal and never restores-then-prints here:
+    // keep output redirected so later exit diagnostics reach the child in order, tell the
+    // child to stop (it clears, drains queued notes, and exits at stdin EOF when this
+    // process dies). A terminal write here could block on a paused terminal and would
+    // delay the cleanup listeners registered after this one.
+    const guardOnExit = (): void => {
       try {
-        restore();
-        if (alive) {
-          child.kill("SIGKILL");
-          // shortcut: SIGKILL is queued, not awaited; a frame write already in flight can land after this clear. Upgrade only if users see leftovers.
-          Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
+        if (ackReceived) return;
+        if (!alive) {
+          restore();
+          return;
         }
+        send({ type: "stop" });
       } catch {
         // Must never throw: a throwing exit listener would skip the launch cleanup registered after it.
       }
     };
-    process.once("exit", killAndClear);
+    process.once("exit", guardOnExit);
 
     let stopping: Promise<void> | undefined;
     return {
       phase(phase: LaunchPhase): void {
-        send({ type: "phase", phase });
+        if (!draining) send({ type: "phase", phase });
       },
       stop: () =>
         (stopping ??= (async () => {
-          restore();
+          // Buffer new diagnostics instead of restoring first: output printed in the gap
+          // would land on the spinner row and the child's later clear would erase the
+          // wrong row. Buffered notes flush after the child's confirmed clear.
+          draining = true;
+          send({ type: "stop" });
           try {
             child.stdin?.end();
           } catch {
             /* the child also ends on its own when aos exits */
           }
-          if (!(await exitedWithin(STOP_TIMEOUT_MS))) {
+          const outcome = await waitAck(STOP_TIMEOUT_MS);
+          if (outcome === "ack") {
+            // The child has cleared its line and latched rendering off, so it cannot write
+            // again. Restore and flush; reap it briefly without blocking the handoff.
+            restore();
+            flushPending();
+            if (!(await exitedWithin(1_000))) {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                /* already gone */
+              }
+            }
+          } else if (outcome === "exited") {
+            // Child died without confirming: not a confirmed clear, so clear once here
+            // (a normal awaited path, never an exit listener), then flush.
+            restore();
+            if (!parentCleared) {
+              parentCleared = true;
+              try {
+                Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
+              } catch {
+                /* best effort */
+              }
+            }
+            flushPending();
+          } else {
+            // Timeout: the child may be blocked on a paused terminal. Kill it and require
+            // its exit as proof it cannot write again; make no terminal write of our own,
+            // which could block the same way. Restore and flush pending diagnostics.
             try {
               child.kill("SIGKILL");
             } catch {
               /* already gone */
             }
             await exitedWithin(1_000);
-            try {
-              process.stderr.write(CLEAR_LINE);
-            } catch {
-              /* best effort */
-            }
+            restore();
+            flushPending();
           }
-          process.off("exit", killAndClear);
+          process.off("exit", guardOnExit);
         })()),
     };
   } catch {

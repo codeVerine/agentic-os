@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, test } from "node:test";
+import { after, describe, test } from "node:test";
 import {
   CLEAR_LINE,
+  frameClearSequence,
   LAUNCH_PHASES,
+  ownsForegroundTerminal,
+  parseForegroundPids,
   parseProgressMessage,
   PHASE_MESSAGES,
   progressEnabled,
+  sameTerminalDevice,
   SPINNER_FRAMES,
   spinnerLine,
   startLaunchProgress,
@@ -17,7 +24,23 @@ const spinnerPath = fileURLToPath(new URL("../src/launchSpinner.ts", import.meta
 const progressModule = new URL("../src/launchProgress.ts", import.meta.url).href;
 const exitModule = new URL("../src/exit.ts", import.meta.url).href;
 
+const fakeDir = mkdtempSync(join(tmpdir(), "aos-spinner-fakes-"));
+after(() => rmSync(fakeDir, { recursive: true, force: true }));
+const writeFake = (name: string, body: string): string => {
+  const path = join(fakeDir, name);
+  writeFileSync(path, body);
+  return path;
+};
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const waitFor = async (check: () => boolean, timeoutMs: number, what: string): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await sleep(50);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+};
 const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
 const tailAfterClear = (text: string): string => {
   const index = text.lastIndexOf(CLEAR_LINE);
@@ -106,6 +129,33 @@ describe("launch progress pure parts", () => {
     assert.equal(Array.from(line).length, 9);
   });
 
+  test("frameClearSequence erases every row of a rewrapped frame", () => {
+    assert.equal(frameClearSequence(35, 80), CLEAR_LINE);
+    assert.equal(frameClearSequence(0, 80), CLEAR_LINE);
+    const twoRows = frameClearSequence(100, 80);
+    assert.equal(occurrences(twoRows, "\x1b[2K"), 2);
+    assert.equal(occurrences(twoRows, "\x1b[1A"), 1);
+    const threeRows = frameClearSequence(161, 80);
+    assert.equal(occurrences(threeRows, "\x1b[2K"), 3);
+    assert.equal(occurrences(threeRows, "\x1b[1A"), 2);
+  });
+
+  test("foreground terminal helpers parse ps output and compare devices", () => {
+    assert.deepEqual(parseForegroundPids("123 456"), { tpgid: 123, pgid: 456 });
+    assert.equal(parseForegroundPids("nope"), undefined);
+    assert.equal(sameTerminalDevice(5, 5), true);
+    assert.equal(sameTerminalDevice(5, 6), false);
+    assert.equal(sameTerminalDevice(0, 6), true);
+    assert.equal(typeof ownsForegroundTerminal(), "boolean");
+  });
+
+  test("launch stops the spinner before writing the credentials file", () => {
+    const launch = readFileSync(fileURLToPath(new URL("../src/launch.ts", import.meta.url)), "utf8");
+    const body = launch.slice(launch.indexOf("async function runLaunch"));
+    assert.ok(body.indexOf("await progress.stop()") < body.indexOf("writeEnvFile("));
+    assert.match(body, /finally \{\s*await progress\.stop\(\);/);
+  });
+
   test("parseProgressMessage accepts valid messages and rejects invalid ones", () => {
     assert.deepEqual(parseProgressMessage('{"type":"phase","phase":"container"}'), { type: "phase", phase: "container" });
     assert.deepEqual(parseProgressMessage('{"type":"note","stream":"stderr","text":"aos: hello\\n"}'), {
@@ -113,6 +163,13 @@ describe("launch progress pure parts", () => {
       stream: "stderr",
       text: "aos: hello\n",
     });
+    assert.deepEqual(parseProgressMessage('{"type":"note","stream":"stdout","text":"x","seq":3}'), {
+      type: "note",
+      stream: "stdout",
+      text: "x",
+      seq: 3,
+    });
+    assert.deepEqual(parseProgressMessage('{"type":"stop"}'), { type: "stop" });
     for (const line of [
       "not json",
       "null",
@@ -120,6 +177,7 @@ describe("launch progress pure parts", () => {
       '{"type":"phase","phase":"nope"}',
       '{"type":"note","stream":"fd3","text":"x"}',
       '{"type":"note","stream":"stderr","text":5}',
+      '{"type":"note","stream":"stderr","text":"x","seq":-1}',
     ]) {
       assert.equal(parseProgressMessage(line), undefined, line);
     }
@@ -158,7 +216,7 @@ describe("launch spinner child", () => {
     assert.equal(run.stdout, "out\n");
   });
 
-  test("ignores SIGINT and exits on stdin EOF", async () => {
+  test("stops drawing on SIGINT and exits on stdin EOF", async () => {
     const run = spawnSpinner();
     await sleep(400);
     run.child.kill("SIGINT");
@@ -211,8 +269,7 @@ describe("launch progress controller", () => {
           `const p = startLaunchProgress({ enabled: true });`,
           `p.phase("container");`,
           `await new Promise((resolve) => setTimeout(resolve, 400));`,
-          // process.exit, not exitCode: a ref'd spinner child keeps a natural exit alive, and real aos always stops the spinner first.
-          `process.exit(3);`,
+          `process.exitCode = 3;`,
         ].join("\n"),
       ],
       { stdio: ["pipe", "pipe", "pipe"] },
@@ -269,5 +326,192 @@ describe("launch progress controller", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.ok(result.stderr.endsWith("late\n"), JSON.stringify(result.stderr.slice(-40)));
     assertNoFrames(tailAfterClear(result.stderr));
+  });
+
+  // Regression: a child that never stops on EOF (e.g. blocked writing to a paused terminal)
+  // must not hang stop(), must not get a terminal write from the parent, and its pending
+  // diagnostics must still print. The launch stops the spinner before the env file exists,
+  // so this bounded wait cannot extend the credentials file lifetime.
+  test("stop is bounded when the child ignores EOF and never confirms", () => {
+    const fake = writeFake("never-stops.mjs", "setInterval(() => {}, 1000);\n");
+    const started = Date.now();
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `p.phase("container");`,
+        `console.error("aos: pending warning");`,
+        `await p.stop();`,
+        `console.error("after-stop");`,
+      ].join("\n"),
+    );
+    assert.ok(Date.now() - started < 10_000, `stop took ${Date.now() - started}ms`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: pending warning\n"), 1, result.stderr);
+    assert.ok(result.stderr.endsWith("after-stop\n"), JSON.stringify(result.stderr.slice(-60)));
+    assert.ok(!result.stderr.includes(CLEAR_LINE), "parent must not clear the terminal on the timeout path");
+  });
+
+  // Regression: a warning sent to a child that dies before confirming must be printed
+  // direct, not silently dropped with the pipe write.
+  test("a warning pending when the child dies is printed direct exactly once", () => {
+    const fake = writeFake("dies.mjs", "setTimeout(() => process.exit(1), 300);\n");
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `p.phase("container");`,
+        `console.error("aos: critical warning");`,
+        `await new Promise((resolve) => setTimeout(resolve, 700));`,
+        `await p.stop();`,
+        `console.error("done");`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: critical warning"), 1, result.stderr);
+    assert.ok(result.stderr.endsWith("done\n"));
+  });
+
+  // Regression: unexpected child death after a frame is not a confirmed clear; the parent
+  // clears the frame before later diagnostics print.
+  test("unexpected child death after a frame clears it before later diagnostics", () => {
+    const fake = writeFake(
+      "crash-after-frame.mjs",
+      `import { writeSync } from "node:fs";\ntry { writeSync(2, ${JSON.stringify(CLEAR_LINE + "⠹ aos: starting the container (0s)")}); } catch {}\nprocess.exit(1);\n`,
+    );
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `await new Promise((resolve) => setTimeout(resolve, 600));`,
+        `console.error("aos: after crash");`,
+        `await p.stop();`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /starting the container/);
+    assert.ok(tailAfterClear(result.stderr).includes("aos: after crash"), JSON.stringify(result.stderr));
+    assertNoFrames(tailAfterClear(result.stderr));
+  });
+
+  // Regression: a diagnostic logged while stop() is draining must print after the child's
+  // final clear, not joined onto the spinner row.
+  test("a warning during a delayed stop prints after the final clear", () => {
+    const fake = writeFake(
+      "delayed-ack.mjs",
+      [
+        `import { writeSync } from "node:fs";`,
+        `import { createInterface } from "node:readline";`,
+        `try { writeSync(2, "⠹ aos: starting the container (0s)"); } catch {}`,
+        `createInterface({ input: process.stdin }).on("line", (line) => {`,
+        `  if (!line.includes('"stop"')) return;`,
+        `  setTimeout(() => {`,
+        `    try { writeSync(2, ${JSON.stringify(CLEAR_LINE)}); } catch {}`,
+        `    try { writeSync(3, "stopped\\n"); } catch {}`,
+        `    process.exit(0);`,
+        `  }, 800);`,
+        `});`,
+        `setInterval(() => {}, 1000);`,
+        ``,
+      ].join("\n"),
+    );
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `await new Promise((resolve) => setTimeout(resolve, 600));`,
+        `const stopping = p.stop();`,
+        `await new Promise((resolve) => setTimeout(resolve, 100));`,
+        `console.error("aos: heartbeat warning");`,
+        `await stopping;`,
+        `console.error("aos: after attach");`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!result.stderr.includes("(0s)aos: heartbeat warning"), result.stderr);
+    const tail = tailAfterClear(result.stderr);
+    assert.ok(tail.startsWith("aos: heartbeat warning\naos: after attach\n"), JSON.stringify(tail));
+  });
+
+  // Regression: SIGTERM to the whole foreground group (parent + spinner child) clears the
+  // frame before the exit-cleanup diagnostic prints.
+  test("a process-group SIGTERM clears the frame before cleanup prints", async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          `import { cleanupOnExit } from ${JSON.stringify(exitModule)};`,
+          `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+          `const p = startLaunchProgress({ enabled: true });`,
+          `p.phase("container");`,
+          `cleanupOnExit(() => console.error("aos: cleanup ran"));`,
+          `await new Promise((resolve) => setTimeout(resolve, 10_000));`,
+        ].join("\n"),
+      ],
+      { stdio: ["pipe", "pipe", "pipe"], detached: true },
+    );
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    try {
+      await waitFor(() => stderr.includes("aos: starting the container"), 5_000, "spinner frame");
+      process.kill(-(child.pid ?? 0), "SIGTERM");
+      const code = await Promise.race([
+        new Promise<number | null>((resolve) => child.once("close", (closeCode) => resolve(closeCode))),
+        sleep(5_000).then(() => {
+          throw new Error(`group-killed script did not exit; stderr: ${JSON.stringify(stderr.slice(-200))}`);
+        }),
+      ]);
+      assert.equal(code, 143);
+    } finally {
+      try {
+        process.kill(-(child.pid ?? 0), "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+    assert.ok(stderr.endsWith("aos: cleanup ran\n"), JSON.stringify(stderr.slice(-80)));
+    assert.ok(stderr.lastIndexOf(CLEAR_LINE) < stderr.indexOf("aos: cleanup ran"), JSON.stringify(stderr.slice(-120)));
+    assertNoFrames(tailAfterClear(stderr));
+  });
+
+  // Regression: SIGKILL to the parent only; the spinner child gets stdin EOF, clears its
+  // line as its last output, and exits (the stderr pipe closing proves the last part).
+  test("parent SIGKILL: the child clears on EOF as its last output and exits", async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+          `const p = startLaunchProgress({ enabled: true });`,
+          `p.phase("container");`,
+          `await new Promise((resolve) => setTimeout(resolve, 10_000));`,
+        ].join("\n"),
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    await waitFor(() => stderr.includes("aos: starting the container"), 5_000, "spinner frame");
+    child.kill("SIGKILL");
+    const { signal } = await Promise.race([
+      closed,
+      sleep(3_000).then(() => {
+        throw new Error(`stderr pipe did not close within 3s; stderr tail: ${JSON.stringify(stderr.slice(-120))}`);
+      }),
+    ]);
+    assert.equal(signal, "SIGKILL");
+    assert.ok(stderr.endsWith(CLEAR_LINE), JSON.stringify(stderr.slice(-60)));
+    assert.equal(tailAfterClear(stderr), "");
   });
 });

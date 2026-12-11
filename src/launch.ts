@@ -324,6 +324,10 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     progress.phase("git");
     setGitIdentity(containerName, identity);
     progress.phase("launch");
+    // Stop the spinner before the credentials file exists: shutdown (bounded, and never a
+    // terminal write of our own) must not extend the file's lifetime or delay its removal
+    // in the finally block below, where this same stop() is already settled.
+    await progress.stop();
     writeEnvFile(
       envFile,
       sessionEnv({
@@ -334,7 +338,6 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
         locked: { ...github.env, ...safeDirectoryEnv(safeDirectories) },
       }),
     );
-    await progress.stop();
     attachCalled = true;
     try {
       exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
