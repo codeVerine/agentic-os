@@ -25,6 +25,7 @@ import { prepareGithubAccess } from "./github.ts";
 import { sandboxTuning } from "./hardening.ts";
 import { hookRunnerProblems } from "./hookrunners.ts";
 import { terminalEnv } from "./hostenv.ts";
+import { type LaunchProgress, startLaunchProgress } from "./launchProgress.ts";
 import {
   type AosPaths,
   assertInitialised,
@@ -71,6 +72,15 @@ export interface LaunchOptions {
 }
 
 export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions): Promise<number> {
+  const progress = startLaunchProgress({ env: options.hostEnv });
+  try {
+    return await runLaunch(spec, rawArgs, options, progress);
+  } finally {
+    await progress.stop();
+  }
+}
+
+async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions, progress: LaunchProgress): Promise<number> {
   const { paths } = options;
   // Validated before anything else: a tuning typo must fail before a worktree lease is taken.
   const tuning = sandboxTuning(options.hostEnv);
@@ -79,6 +89,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   const project = locateProject(options.cwd);
   assertCommittedGitRepo(project);
   assertInitialised(paths);
+  progress.phase("image");
   const ids = hostIds();
   const image = assertImageMatchesHost(ids);
   const toolchain = image.Labels?.["aos.npm-toolchain"];
@@ -89,10 +100,12 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   mkdirSync(developerTools, { recursive: true });
   mkdirSync(join(developerTools, "bin"), { recursive: true });
 
+  progress.phase("state");
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
   for (const defaults of spec.autonomyDefaults) applyDefaults(agentDir, defaults);
   const secrets = readSecretsEnv(paths.secretsEnv);
 
+  if (!here) progress.phase("worktree");
   const target = here
     ? { hostRoot: project.root, sandboxName: project.sandboxName, branch: undefined, subdir: project.subdir }
     : await resolveWorktreeTarget(spec.name, agentArgs, project, paths, agentDir);
@@ -148,6 +161,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
     const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, agentArgs);
 
+    progress.phase("heartbeat");
     mkdirSync(paths.run, { recursive: true });
     // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.
     runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
@@ -252,6 +266,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       return { hostPath, sandboxPath };
     });
 
+    progress.phase("github");
     github = prepareGithubAccess({
       secrets,
       repoRoot: target.hostRoot,
@@ -262,6 +277,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       notify: (message) => console.error(`aos: ${message}`),
     });
 
+    progress.phase("mounts");
     const preCommitCache = join(paths.preCommitCache, key);
     mkdirSync(preCommitCache, { recursive: true });
 
@@ -293,6 +309,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       session && target.branch
         ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
         : undefined;
+    progress.phase("container");
     const worktreeId = target.session?.id ?? target.freshLease?.id;
     startContainer({
       launchId,
@@ -304,7 +321,9 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       tuning,
       ...(worktreeId === undefined ? {} : { worktreeId }),
     });
+    progress.phase("git");
     setGitIdentity(containerName, identity);
+    progress.phase("launch");
     writeEnvFile(
       envFile,
       sessionEnv({
@@ -315,6 +334,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
         locked: { ...github.env, ...safeDirectoryEnv(safeDirectories) },
       }),
     );
+    await progress.stop();
     attachCalled = true;
     try {
       exitCode = await attach(execArgs(containerName, envFile, argv, process.stdin.isTTY === true));
@@ -331,6 +351,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   } catch (error) {
     failure = error;
   } finally {
+    await progress.stop();
     heartbeatExpectedExit = true;
     try {
       heartbeatChild?.kill();
