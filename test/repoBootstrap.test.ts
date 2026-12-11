@@ -31,6 +31,8 @@ const settings: UserGitSettings = {
   branch: "main",
   excludesFile: undefined,
   attributesFile: undefined,
+  objectFormat: undefined,
+  refStorage: undefined,
   wantsSigning: false,
 };
 
@@ -401,6 +403,111 @@ describe("normal repository after bootstrap", () => {
     assert.equal(gitOut(dir, "symbolic-ref", "--short", "HEAD").trim(), "topic");
     execFileSync("git", ["-C", dir, "switch", "main"]);
     assert.equal(locateProject(dir).root, dir);
+  });
+});
+
+describe("review-3 regressions", () => {
+  test("B1: symlinked state/run with a stale session.env is refused before any prompt or write", async () => {
+    const paths = aosPaths(join(base, "aos-root-b1"));
+    mkdirSync(join(paths.root, "state"), { recursive: true });
+    const outsideRun = folder("outside-run-b1");
+    const launchDir = join(outsideRun, "launch");
+    mkdirSync(launchDir);
+    writeFileSync(join(launchDir, "session.env"), "SECRET=1\n");
+    symlinkSync(outsideRun, join(paths.root, "state", "run"));
+    let asked = false;
+    await assert.rejects(
+      ensureCommittedRepo({
+        cwd: launchDir,
+        agentName: "pi",
+        gitInit: false,
+        interactive: true,
+        paths,
+        home: join(base, "home"),
+        log: () => {},
+        confirm: async () => { asked = true; return true; },
+      }),
+      /overlaps the private aos state/,
+    );
+    assert.equal(asked, false);
+    assert.equal(existsSync(join(launchDir, ".git")), false);
+  });
+
+  test("M2a: a UTF-16LE private key is left out by its converted content", () => {
+    const dir = folder("major2a");
+    writeFileSync(join(dir, ".gitattributes"), "*.txt working-tree-encoding=UTF-16LE\n");
+    writeFileSync(join(dir, "key.txt"), Buffer.from("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", "utf16le"));
+    writeFileSync(join(dir, "a.txt"), "a\n");
+    const plan = planFirstCommit(dir, settings);
+    assert.equal(plan.leftOut.find((entry) => entry.path === "key.txt")?.reason, "private-key");
+    makeFirstCommit(plan);
+    const tree = gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n");
+    assert.equal(tree.includes("key.txt"), false);
+    assert.ok(tree.includes("a.txt"));
+  });
+
+  test("M2b: a file expanding past 50 MiB when converted is left out large", () => {
+    const dir = folder("major2b");
+    writeFileSync(join(dir, ".gitattributes"), "*.dat working-tree-encoding=ISO-8859-1\n");
+    writeFileSync(join(dir, "big.dat"), Buffer.alloc(30 * 1024 * 1024, 0xe9));
+    writeFileSync(join(dir, "a.txt"), "a\n");
+    const plan = planFirstCommit(dir, settings);
+    const left = plan.leftOut.find((entry) => entry.path === "big.dat");
+    assert.equal(left?.reason, "large");
+    assert.ok((left?.size ?? 0) > 50 * 1024 * 1024);
+    makeFirstCommit(plan);
+    assert.equal(gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n").includes("big.dat"), false);
+  });
+
+  test("M3: .credentials.json is left out and absent from the first commit", () => {
+    assert.equal(secretName(".credentials.json"), true);
+    const dir = folder("major3");
+    writeFileSync(join(dir, ".credentials.json"), "{\"tok\":\"x\"}\n");
+    writeFileSync(join(dir, "a.txt"), "a\n");
+    const plan = planFirstCommit(dir, settings);
+    assert.equal(plan.leftOut.find((entry) => entry.path === ".credentials.json")?.reason, "secret-name");
+    makeFirstCommit(plan);
+    assert.equal(gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n").includes(".credentials.json"), false);
+  });
+
+  test("M4: an invalid local .git does not fall back to a committed parent", () => {
+    const parent = initCommittedRepo(join(base, "major4parent"));
+    assert.deepEqual(inspectRepoState(folder(join("major4parent", "sub"))), { kind: "committed" });
+    const bad = join(parent, "bad");
+    mkdirSync(join(bad, ".git"), { recursive: true });
+    assert.throws(() => inspectRepoState(bad), /has a \.git with no commits/);
+  });
+
+  test("M5: init.defaultObjectFormat=sha256 matches plain git init", async (t) => {
+    try {
+      execFileSync("git", ["init", "-q", "--object-format=sha256", join(base, "fmt-probe")]);
+    } catch {
+      t.skip("git init --object-format=sha256 unsupported");
+      return;
+    }
+    const cfg = join(base, "gitconfig-sha256");
+    writeFileSync(cfg, "[user]\n\tname = aos\n\temail = aos@example.com\n[init]\n\tdefaultObjectFormat = sha256\n");
+    const previous = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = cfg;
+    try {
+      const dir = folder("major5");
+      writeFileSync(join(dir, "a.txt"), "a\n");
+      await runEnsure(dir, { interactive: false, gitInit: true });
+      assert.equal(gitOut(dir, "rev-parse", "--show-object-format").trim(), "sha256");
+      assert.equal(gitOut(dir, "rev-parse", "HEAD").trim().length, 64);
+      const reference = join(base, "plain-sha256-ref");
+      execFileSync("git", ["init", "-q", reference]);
+      assert.equal(readFileSync(join(dir, ".git", "config"), "utf8"), readFileSync(join(reference, ".git", "config"), "utf8"));
+    } finally {
+      process.env.GIT_CONFIG_GLOBAL = previous;
+    }
+  });
+
+  test("minor6: 30000 paths are attributed in batches under the listing bound", () => {
+    const dir = folder("minor6");
+    for (let i = 0; i < 30_000; i++) writeFileSync(join(dir, `f${i}-${"a".repeat(18)}.txt`), "x");
+    const plan = planFirstCommit(dir, settings);
+    assert.equal(plan.include.length, 30_000);
   });
 });
 

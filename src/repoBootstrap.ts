@@ -1,6 +1,7 @@
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
+import { TextDecoder } from "node:util";
 import { AosError } from "./errors.ts";
 import { spawnGit } from "./git.ts";
 import { assertProjectOutsideHome, canonicalPath, type AosPaths } from "./paths.ts";
@@ -9,7 +10,7 @@ export const LARGE_FILE_BYTES = 50 * 1024 * 1024;
 const KEY_SCAN_BYTES = 1024 * 1024;
 const LIST_MAX_BYTES = 64 * 1024 * 1024;
 const PRIVATE_KEY = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/;
-const SECRET_NAMES = new Set([".pypirc", ".netrc", ".git-credentials", ".htpasswd", "credentials.json", "auth.json",
+const SECRET_NAMES = new Set([".pypirc", ".netrc", ".git-credentials", ".credentials.json", "credentials.json", "auth.json",
   "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]);
 const SECRET_SUFFIXES = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".kdbx", ".tfstate", ".tfstate.backup"];
 export const DEFAULT_EXCLUDES = [".DS_Store", ".env", ".env.local", ".env.*.local", "node_modules/"];
@@ -25,6 +26,9 @@ export interface UserGitSettings {
   /** Absolute paths, or undefined when not set. Plain data files: git reads patterns from them. */
   readonly excludesFile: string | undefined;
   readonly attributesFile: string | undefined;
+  /** Validated init formats from the user's config, passed explicitly to the isolated init. */
+  readonly objectFormat: string | undefined;
+  readonly refStorage: string | undefined;
   /** The user's config asks for signed commits. The first commit is never signed. */
   readonly wantsSigning: boolean;
 }
@@ -57,16 +61,10 @@ function isoGit(dir: string, settings: Pick<UserGitSettings, "excludesFile" | "a
     "-c", "gc.auto=0",
   ];
   const location = options.gitDir === undefined ? [] : [`--git-dir=${options.gitDir}`, `--work-tree=${dir}`];
+  const env = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CEILING_DIRECTORIES: dirname(dir), GIT_LITERAL_PATHSPECS: "1", GIT_TERMINAL_PROMPT: "0", ...options.env };
   return spawnGit([...location, "-C", dir, ...config, ...args], {
     encoding: "utf8",
-    env: {
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CEILING_DIRECTORIES: dirname(dir),
-      GIT_LITERAL_PATHSPECS: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      ...options.env,
-    },
+    env,
     ...(options.input === undefined ? {} : { input: options.input }),
     ...(options.maxBuffer === undefined ? {} : { maxBuffer: options.maxBuffer }),
   });
@@ -78,6 +76,10 @@ function isoGitOk(dir: string, settings: UserGitSettings, args: readonly string[
     throw new AosError(`git ${args[0]} failed in ${dir}: ${(result.stderr || result.error?.message || result.stdout || "").trim()}`);
   }
   return result.stdout.trim();
+}
+
+function pickFormat(value: string, allowed: readonly string[]): string | undefined {
+  return allowed.includes(value) ? value : undefined;
 }
 
 function readUserGitSettings(dir: string): UserGitSettings {
@@ -95,6 +97,8 @@ function readUserGitSettings(dir: string): UserGitSettings {
     branch,
     excludesFile: read("--path", "--get", "core.excludesFile") || undefined,
     attributesFile: read("--path", "--get", "core.attributesFile") || undefined,
+    objectFormat: pickFormat(read("--get", "init.defaultObjectFormat"), ["sha1", "sha256"]),
+    refStorage: pickFormat(read("--get", "init.defaultRefStorage"), ["files", "reftable"]),
     wantsSigning,
   };
 }
@@ -107,10 +111,12 @@ export function inspectRepoState(cwd: string): RepoState {
     throw new AosError(`Current directory ${cwd} does not exist.`);
   }
   if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false }) !== undefined) {
-    if (spawnGit(["-C", dir, "rev-parse", "--verify", "--quiet", "HEAD"]).status === 0) return { kind: "committed" };
-    throw new AosError(
-      `${dir} has a .git with no commits. aos sets up only folders that have no .git. Make the first commit yourself (git add -A && git commit -m "Initial commit"), then run the command again.`,
-    );
+    // Accept HEAD only when discovery actually used this local .git; an invalid local entry
+    // (for example an empty folder) must not fall back to a committed parent repository.
+    const localTop = spawnGit(["-C", dir, "rev-parse", "--show-toplevel"]);
+    const usedLocal = localTop.status === 0 && realpathSync(localTop.stdout.trim()) === dir;
+    if (usedLocal && spawnGit(["-C", dir, "rev-parse", "--verify", "--quiet", "HEAD"]).status === 0) return { kind: "committed" };
+    throw new AosError(`${dir} has a .git with no commits. aos sets up only folders that have no .git. Make the first commit yourself (git add -A && git commit -m "Initial commit"), then run the command again.`);
   }
   const top = spawnGit(["-C", dir, "rev-parse", "--show-toplevel"]);
   if (top.status === 0) {
@@ -127,12 +133,10 @@ export function assertBootstrapAllowed(dir: string, paths: AosPaths, home: strin
   if (dir.includes(":") || dir.includes(",")) {
     throw new AosError(`Project path ${dir} contains ":" or ",", which Docker bind mounts cannot express.`);
   }
-  const privateDirs = [paths.secrets, join(paths.root, "state")];
+  const privateDirs = [paths.secrets, paths.run, paths.gitdirs, paths.worktrees, paths.githubRepos, join(paths.root, "state")];
   try {
     for (const name of readdirSync(paths.secrets)) privateDirs.push(join(paths.secrets, name));
-  } catch {
-    // No secrets folder to list; the folder itself is still checked below.
-  }
+  } catch { /* No secrets folder to list; the folder itself is still checked below. */ }
   for (const candidate of privateDirs) {
     const p = canonicalPath(candidate);
     if (dir === p || dir.startsWith(p + sep) || p.startsWith(dir + sep)) {
@@ -152,6 +156,26 @@ export function excludeLine(path: string): string {
   return "/" + path.replace(/[\\*?[!#]/g, "\\$&").replace(/ $/, "\\ ");
 }
 
+/** Attribute values for paths, in bounded batches so output stays well under spawnSync's buffer. */
+function checkAttrs(dir: string, settings: UserGitSettings, probe: string, paths: readonly string[]): Map<string, Map<string, string>> {
+  const found = new Map<string, Map<string, string>>();
+  for (let start = 0; start < paths.length; start += 4000) {
+    const batch = paths.slice(start, start + 4000);
+    const result = isoGit(dir, settings, ["check-attr", "-z", "--stdin", "filter", "working-tree-encoding"], { gitDir: probe, input: batch.join("\0") + "\0" });
+    if (result.error !== undefined || result.status !== 0) throw new AosError(`git check-attr failed in ${dir}: ${(result.stderr || result.error?.message || "").trim()}`);
+    const tokens = (result.stdout ?? "").split("\0");
+    if (tokens.at(-1) === "") tokens.pop();
+    for (let i = 0; i + 2 < tokens.length; i += 3) {
+      const path = tokens[i] ?? ""; const attr = tokens[i + 1] ?? ""; const value = tokens[i + 2] ?? "";
+      if (value === "unspecified" || value === "unset") continue;
+      let entry = found.get(path);
+      if (entry === undefined) { entry = new Map(); found.set(path, entry); }
+      entry.set(attr, value);
+    }
+  }
+  return found;
+}
+
 export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCommitPlan {
   const scratch = mkdtempSync(join(tmpdir(), "aos-first-commit-"));
   try {
@@ -167,6 +191,7 @@ export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCo
       throw new AosError(`git ls-files failed in ${dir}: ${(list.stderr || list.error?.message || "").trim()}`);
     }
     const candidates = (list.stdout ?? "").split("\0").filter((entry) => entry !== "");
+    const attrsByPath = checkAttrs(dir, settings, probe, candidates);
     const include: string[] = [];
     const leftOut: LeftOut[] = [];
     let includeBytes = 0;
@@ -177,39 +202,31 @@ export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCo
       const st = lstatSync(full, { throwIfNoEntry: false });
       if (st === undefined) { leftOut.push({ path, reason: "unreadable" }); continue; }
       if (st.isFile() && st.size > LARGE_FILE_BYTES) { leftOut.push({ path, reason: "large", size: st.size }); continue; }
-      if (st.isFile() && st.size <= KEY_SCAN_BYTES) {
-        let text: string;
-        try {
-          text = readFileSync(full, "latin1");
-        } catch {
-          leftOut.push({ path, reason: "unreadable" });
-          continue;
+      if (st.isFile()) {
+        const encoding = attrsByPath.get(path)?.get("working-tree-encoding");
+        if (encoding !== undefined) {
+          // git add stores the converted (UTF-8) bytes, so the checks run on those bytes.
+          let decoded: string;
+          try { decoded = new TextDecoder(encoding).decode(readFileSync(full)); } catch { leftOut.push({ path, reason: "unreadable" }); continue; }
+          const convertedSize = Buffer.byteLength(decoded, "utf8");
+          if (convertedSize > LARGE_FILE_BYTES) { leftOut.push({ path, reason: "large", size: convertedSize }); continue; }
+          if (PRIVATE_KEY.test(decoded)) { leftOut.push({ path, reason: "private-key" }); continue; }
+          include.push(path); includeBytes += convertedSize; continue;
         }
-        if (PRIVATE_KEY.test(text)) { leftOut.push({ path, reason: "private-key" }); continue; }
-      } else if (st.isFile()) {
-        try {
-          accessSync(full, constants.R_OK);
-        } catch {
-          leftOut.push({ path, reason: "unreadable" });
-          continue;
+        if (st.size <= KEY_SCAN_BYTES) {
+          let text: string;
+          try { text = readFileSync(full, "latin1"); } catch { leftOut.push({ path, reason: "unreadable" }); continue; }
+          if (PRIVATE_KEY.test(text)) { leftOut.push({ path, reason: "private-key" }); continue; }
+        } else {
+          try { accessSync(full, constants.R_OK); } catch { leftOut.push({ path, reason: "unreadable" }); continue; }
         }
       }
       include.push(path);
       if (st.isFile()) includeBytes += st.size;
     }
-    if (include.length > 0) {
-      const out = isoGitOk(dir, settings, ["check-attr", "-z", "--stdin", "filter"], { gitDir: probe, input: include.join("\0") + "\0" });
-      const tokens = out.split("\0").filter((token) => token !== "");
-      const filtered: string[] = [];
-      for (let i = 0; i + 2 < tokens.length; i += 3) {
-        const value = tokens[i + 2] ?? "";
-        if (value !== "unspecified" && value !== "unset") filtered.push(tokens[i] ?? "");
-      }
-      if (filtered.length > 0) {
-        throw new AosError(
-          `Some files in ${dir} use a git filter (for example Git LFS): ${filtered.slice(0, 5).join(", ")}. aos makes the first commit without your git config, so it cannot apply the filter. Make the first commit yourself, then run the command again.`,
-        );
-      }
+    const filtered = include.filter((path) => attrsByPath.get(path)?.has("filter"));
+    if (filtered.length > 0) {
+      throw new AosError(`Some files in ${dir} use a git filter (for example Git LFS): ${filtered.slice(0, 5).join(", ")}. aos makes the first commit without your git config, so it cannot apply the filter. Make the first commit yourself, then run the command again.`);
     }
     return { dir, settings, include, includeBytes, leftOut };
   } finally {
@@ -221,9 +238,7 @@ function excludeFileText(leftOut: readonly LeftOut[]): string {
   const lines = ["# Written by aos with the first commit.", ...DEFAULT_EXCLUDES];
   if (leftOut.length > 0) {
     lines.push("# Left out of the first commit by aos (large, secret-looking or unreadable files):");
-    for (const entry of leftOut) {
-      if (!entry.path.includes("\n") && !entry.path.includes("\r")) lines.push(excludeLine(entry.path));
-    }
+    for (const entry of leftOut) if (!entry.path.includes("\n") && !entry.path.includes("\r")) lines.push(excludeLine(entry.path));
   }
   return lines.join("\n") + "\n";
 }
@@ -240,17 +255,18 @@ export function makeFirstCommit(plan: FirstCommitPlan): string {
     throw error;
   }
   try {
-    isoGitOk(dir, settings, ["init", "-q", "--template=", `--initial-branch=${settings.branch}`]);
+    isoGitOk(dir, settings, [
+      "init", "-q", "--template=", `--initial-branch=${settings.branch}`,
+      ...(settings.objectFormat === undefined ? [] : [`--object-format=${settings.objectFormat}`]),
+      ...(settings.refStorage === undefined ? [] : [`--ref-format=${settings.refStorage}`]),
+    ]);
     mkdirSync(join(dotGit, "info"));
     writeFileSync(join(dotGit, "info", "exclude"), excludeFileText(plan.leftOut), { flag: "wx" });
     const at = { gitDir: dotGit };
     if (plan.include.length > 0) {
       isoGitOk(dir, settings, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], { ...at, input: plan.include.join("\0") });
     }
-    const who = {
-      GIT_AUTHOR_NAME: settings.name, GIT_AUTHOR_EMAIL: settings.email,
-      GIT_COMMITTER_NAME: settings.name, GIT_COMMITTER_EMAIL: settings.email,
-    };
+    const who = { GIT_AUTHOR_NAME: settings.name, GIT_AUTHOR_EMAIL: settings.email, GIT_COMMITTER_NAME: settings.name, GIT_COMMITTER_EMAIL: settings.email };
     isoGitOk(dir, settings, ["commit", "-q", "--allow-empty", "--no-verify", "-m", "Initial commit"], { ...at, env: who });
     return isoGitOk(dir, settings, ["rev-parse", "--short", "HEAD"], at);
   } catch (error) {
@@ -296,10 +312,7 @@ export function githubRepoName(dir: string): string | undefined {
 }
 
 function githubHint(dir: string, branch: string): string[] {
-  return [
-    `aos: the repository is local only. To create a private GitHub repository and push to it, run this in ${dir}:`,
-    `aos:   gh repo create ${githubRepoName(dir) ?? "<name>"} --private --source . --push`,
-  ];
+  return [`aos: the repository is local only. To create a private GitHub repository and push to it, run this in ${dir}:`, `aos:   gh repo create ${githubRepoName(dir) ?? "<name>"} --private --source . --push`];
 }
 
 export async function ensureCommittedRepo(options: EnsureRepoOptions): Promise<void> {
@@ -309,15 +322,11 @@ export async function ensureCommittedRepo(options: EnsureRepoOptions): Promise<v
   const dir = state.dir;
   assertBootstrapAllowed(dir, paths, options.home ?? homedir());
   if (!gitInit && !interactive) {
-    throw new AosError(
-      `${dir} is not a git repository, and aos cannot ask before it makes one because this is not an interactive terminal. Run "aos ${options.agentName} --git-init" to run git init and make a first commit here, or make one yourself.`,
-    );
+    throw new AosError(`${dir} is not a git repository, and aos cannot ask before it makes one because this is not an interactive terminal. Run "aos ${options.agentName} --git-init" to run git init and make a first commit here, or make one yourself.`);
   }
   const settings = readUserGitSettings(dir);
   if (settings.name === "" || settings.email === "") {
-    throw new AosError(
-      'git needs your name and email for the first commit. Run: git config --global user.name "Your Name" && git config --global user.email "you@example.com", then run the command again.',
-    );
+    throw new AosError('git needs your name and email for the first commit. Run: git config --global user.name "Your Name" && git config --global user.email "you@example.com", then run the command again.');
   }
   const plan = planFirstCommit(dir, settings);
   for (const line of describePlan(plan)) options.log(line);
