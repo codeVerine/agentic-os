@@ -25,6 +25,7 @@ import { prepareGithubAccess } from "./github.ts";
 import { sandboxTuning } from "./hardening.ts";
 import { hookRunnerProblems } from "./hookrunners.ts";
 import { terminalEnv } from "./hostenv.ts";
+import { type LaunchProgress, startLaunchProgress } from "./launchProgress.ts";
 import {
   type AosPaths,
   assertInitialised,
@@ -71,6 +72,15 @@ export interface LaunchOptions {
 }
 
 export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions): Promise<number> {
+  const progress = startLaunchProgress({ env: options.hostEnv });
+  try {
+    return await runLaunch(spec, rawArgs, options, progress);
+  } finally {
+    await progress.stop();
+  }
+}
+
+async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions, progress: LaunchProgress): Promise<number> {
   const { paths } = options;
   // Validated before anything else: a tuning typo must fail before a worktree lease is taken.
   const tuning = sandboxTuning(options.hostEnv);
@@ -79,6 +89,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   const project = locateProject(options.cwd);
   assertCommittedGitRepo(project);
   assertInitialised(paths);
+  progress.phase("image");
   const ids = hostIds();
   const image = assertImageMatchesHost(ids);
   const toolchain = image.Labels?.["aos.npm-toolchain"];
@@ -89,15 +100,19 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   mkdirSync(developerTools, { recursive: true });
   mkdirSync(join(developerTools, "bin"), { recursive: true });
 
+  progress.phase("state");
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
   for (const defaults of spec.autonomyDefaults) applyDefaults(agentDir, defaults);
   const secrets = readSecretsEnv(paths.secretsEnv);
 
+  if (!here) progress.phase("worktree");
   const target = here
     ? { hostRoot: project.root, sandboxName: project.sandboxName, branch: undefined, subdir: project.subdir }
     : await resolveWorktreeTarget(spec.name, agentArgs, project, paths, agentDir);
   if (here) {
-    console.error(
+    // Confirmed delivery: say() resolves only once the warning is on the terminal (or
+    // written direct after a bounded wait), so it cannot be lost with the spinner.
+    await progress.say(
       `aos: --here runs ${spec.name} in your own checkout with read-write access to your real .git: ` +
         `an agent's config, hooks, refs or remote changes run on the Mac on your next git command. ` +
         `Use "aos ${spec.name}" (worktree mode) for anything you would not run on the Mac directly.`,
@@ -148,6 +163,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
     const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, agentArgs);
 
+    progress.phase("heartbeat");
     mkdirSync(paths.run, { recursive: true });
     // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.
     runDir = mkdtempSync(join(paths.run, `${spec.name}-`));
@@ -181,6 +197,9 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
           // As above.
         }
       }
+      // Last, after every resource step: flush diagnostics buffered during a draining
+      // stop. No-op on the normal release() path (the exit guard did not restore).
+      progress.flushAfterCleanup();
     });
     spoolDir = mkdtempSync(join(paths.run, "github-"));
     // The container's watchdog stops it when this heartbeat stops changing, tying its lifetime to
@@ -252,6 +271,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       return { hostPath, sandboxPath };
     });
 
+    progress.phase("github");
     github = prepareGithubAccess({
       secrets,
       repoRoot: target.hostRoot,
@@ -262,6 +282,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       notify: (message) => console.error(`aos: ${message}`),
     });
 
+    progress.phase("mounts");
     const preCommitCache = join(paths.preCommitCache, key);
     mkdirSync(preCommitCache, { recursive: true });
 
@@ -293,6 +314,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       session && target.branch
         ? startSessionSync({ paths, key, commonDir, worktreePath: target.hostRoot, session, branch: target.branch, scratchDir: runDir })
         : undefined;
+    progress.phase("container");
     const worktreeId = target.session?.id ?? target.freshLease?.id;
     startContainer({
       launchId,
@@ -304,7 +326,13 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
       tuning,
       ...(worktreeId === undefined ? {} : { worktreeId }),
     });
+    progress.phase("git");
     setGitIdentity(containerName, identity);
+    progress.phase("launch");
+    // Stop the spinner before the credentials file exists: shutdown (bounded, and never a
+    // terminal write of our own) must not extend the file's lifetime or delay its removal
+    // in the finally block below, where this same stop() is already settled.
+    await progress.stop();
     writeEnvFile(
       envFile,
       sessionEnv({
@@ -339,7 +367,9 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     }
     // The exec wrapper normally unlinked session.env before the agent started; this covers an exec that
     // never started, and runs before the git sync so no path keeps plaintext keys on disk. Each step is
-    // guarded so one failure cannot skip the rest.
+    // guarded so one failure cannot skip the rest. Heartbeat shutdown, env removal, and
+    // container removal (release() below) all run before the spinner is stopped: cleanup
+    // and lease rollback must never wait on spinner shutdown or terminal output.
     if (envFile) {
       try {
         rmSync(envFile, { force: true });
@@ -362,6 +392,8 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     } catch {
       // Cleanup steps are already individually guarded.
     }
+    // No spinner shutdown here: stop() is started only after lease rollback below, so
+    // neither container cleanup nor rollback can wait on (or be blocked by) the spinner.
   }
   if (failure !== undefined) {
     // Roll back only on established pre-start failure: setup threw before attach was called, or
@@ -371,6 +403,8 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     // by-then-dead activePid) stays recoverable via resume or worktree rm, though prune still
     // requires the worktree clean and merged.
     if (!attachCalled || attachRejected) await rollbackFreshWorktree(paths, key, project.root, target);
+    // After cleanup and rollback: now stop() may clear and flush pending diagnostics.
+    await progress.stop();
     throw failure;
   }
   return exitCode;

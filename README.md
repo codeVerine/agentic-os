@@ -158,6 +158,10 @@ aos pi --model openrouter/moonshotai/kimi-k2.6
 aos opencode --help
 ```
 
+While aos prepares a launch (image check, worktree, container start), it shows one status line with a
+spinner and the current step. It clears the line before the agent starts. It shows nothing extra when
+stdout or stderr is not a terminal.
+
 ## Commands
 
 | Command | What it does |
