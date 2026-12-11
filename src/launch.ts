@@ -37,14 +37,13 @@ import {
   sharedGitDirMount,
 } from "./paths.ts";
 import { projectKey } from "./registry.ts";
-import { ensureCommittedRepo, hostGh } from "./repoBootstrap.ts";
+import { ensureCommittedRepo } from "./repoBootstrap.ts";
 import { ensureAgentStateDirs, readSecretsEnv, selectAgentEnv } from "./secrets.ts";
 import {
   describeImport,
   HOST_REMOTE_NAME,
   readSessionHeadBranch,
   readSessionTip,
-  objectDirs,
   type SessionGit,
   sessionGitMounts,
   syncSession,
@@ -120,12 +119,10 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     interactive: process.stdin.isTTY === true && process.stderr.isTTY === true,
     paths,
     confirm: confirmPrompt,
-    gh: hostGh(options.hostEnv),
     log: (line) => console.error(line),
   });
   const project = locateProject(options.cwd);
   assertCommittedGitRepo(project);
-  // Before any worktree lease or GitHub access: a home-folder repository must never be leased.
   assertProjectOutsideHome(project.root);
 
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
@@ -173,14 +170,10 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     }
     // A worktree session mounts its own git directory instead of the shared one, so that is what git must trust.
     const sharedGitDir = sharedGitDirMount(target.hostRoot);
-    assertStateOutsideProjectMounts(
-      [paths.root, paths.secrets, paths.run, paths.gitdirs, paths.worktrees, paths.githubRepos],
-      [target.hostRoot, ...(sharedGitDir === undefined ? [] : [sharedGitDir]), ...objectDirs(commonDir)],
-      {
-        allowedUnder: [paths.projects],
-        reversePaths: [paths.secrets, paths.run, paths.gitdirs, paths.worktrees, paths.githubRepos],
-      },
-    );
+    assertStateOutsideProjectMounts([paths.root, paths.secrets, paths.run, paths.gitdirs], [
+      target.hostRoot,
+      ...(sharedGitDir === undefined ? [] : [sharedGitDir]),
+    ]);
     const safeDirectories = session
       ? [sandboxProjectRoot, session.gitDir]
       : sharedGitDir === undefined
