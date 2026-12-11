@@ -132,8 +132,10 @@ describe("launch progress pure parts", () => {
     const finallyBlock = body.slice(body.indexOf("} finally {"));
     assert.ok(finallyBlock.indexOf("heartbeatChild?.kill()") < finallyBlock.indexOf("release?.()"));
     assert.ok(finallyBlock.indexOf("rmSync(envFile") < finallyBlock.indexOf("release?.()"));
-    assert.ok(finallyBlock.indexOf("release?.()") < finallyBlock.indexOf("void progress.stop()"));
-    assert.ok(!finallyBlock.includes("await progress.stop()"), "cleanup path must not await spinner stop");
+    const finallyOnly = finallyBlock.slice(0, finallyBlock.indexOf("if (failure !== undefined)"));
+    assert.ok(!finallyOnly.includes("progress.stop()"), "spinner shutdown must not start in the cleanup path");
+    const afterFinally = body.slice(body.indexOf("} finally {"));
+    assert.ok(afterFinally.indexOf("rollbackFreshWorktree") < afterFinally.indexOf("await progress.stop()"), "rollback must finish before spinner stop");
     assert.ok(body.indexOf("progress.say(") > body.indexOf("resolveWorktreeTarget"), "--here warning keeps its original emission point via say()");
   });
 
@@ -403,7 +405,9 @@ describe("launch progress controller", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /starting the container/);
     assert.equal(occurrences(result.stderr, "aos: after crash"), 1, result.stderr);
-    assert.ok(result.stderr.endsWith(CLEAR_LINE), JSON.stringify(result.stderr.slice(-60)));
+    assert.ok(result.stderr.lastIndexOf(CLEAR_LINE) > result.stderr.indexOf("starting the container"), "clear precedes the first post-crash diagnostic");
+    assert.ok(result.stderr.lastIndexOf(CLEAR_LINE) < result.stderr.indexOf("aos: after crash"), JSON.stringify(result.stderr));
+    assert.ok(result.stderr.endsWith("aos: after crash\n"), JSON.stringify(result.stderr.slice(-60)));
   });
 
   // Regression: a diagnostic logged while stop() is draining must print after the child's
@@ -589,12 +593,14 @@ describe("launch progress controller", () => {
         `await new Promise((resolve) => setTimeout(resolve, 400));`,
         `const stopping = p.stop();`,
         `await new Promise((resolve) => setTimeout(resolve, 100));`,
+        `console.error("aos: pending during drain");`,
         `process.kill(process.pid, "SIGTERM");`,
         `await stopping;`,
       ].join("\n"),
     );
     assert.equal(result.status, 143, result.stderr);
     assert.equal(occurrences(result.stderr, "aos: could not remove the container"), 1, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: pending during drain"), 1, result.stderr);
   });
 
   // A warning queued ahead of the stop message drains through the child on parent exit.
