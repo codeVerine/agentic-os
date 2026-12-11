@@ -211,15 +211,6 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     const pending = new Map<number, PendingNote>();
     let noteSeq = 0;
 
-    // Drop pending notes without writing: only for the exit guard while draining, where a
-    // terminal write could block the cleanup listeners registered after it.
-    const dropPending = (): void => {
-      for (const note of pending.values()) {
-        if (note.done) process.nextTick(note.done);
-      }
-      pending.clear();
-    };
-
     // Write one pending note direct and settle its writer. Diagnostics are never dropped
     // on failure paths: unconfirmed text is always flushed through here.
     const flushNote = (seq: number): void => {
@@ -238,12 +229,15 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
       for (const note of [...pending.values()]) flushNote(note.seq);
     };
 
-    // Unexpected child death: restore direct output now; pending notes stay queued for
-    // stop(), which clears any stale frame before flushing them in order. During stop()
-    // the stop path owns the flush instead.
+    // Unexpected child death: keep output buffered (draining) instead of restoring direct
+    // writes onto the stale frame row. stop() owns the handoff: clear, then flush in order.
     function onChildGone(): void {
-      if (draining && !ackReceived) return;
-      if (!ackReceived) restore();
+      if (ackReceived) {
+        flushPending();
+        return;
+      }
+      if (draining) return;
+      draining = true;
     }
 
     if (ackStream) {
@@ -347,11 +341,11 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     };
 
     // Runs before any later exit listener (registered in startLaunchProgress, before
-    // cleanupOnExit). Never writes to the terminal: a write here could block on a paused
-    // terminal and delay the cleanup listeners registered after this one.
-    // - Stop already draining: stdin is ended and no stop continuation will run after
-    //   process.exit(). Restore direct output (later cleanup diagnostics print direct)
-    //   and drop buffered notes rather than flushing them ahead of cleanup.
+    // cleanupOnExit).
+    // - Stop already draining (or child dead and buffering): no stop continuation will run
+    //   after process.exit(), so restore direct output and flush pending notes straight
+    //   to stderr now; later cleanup diagnostics then print direct too. Setup diagnostics
+    //   are never silently dropped on a signal.
     // - Otherwise keep output redirected so later exit diagnostics reach the child in
     //   order, and tell the child to stop (it clears, drains queued notes, and exits at
     //   stdin EOF when this process dies).
@@ -360,7 +354,7 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
         if (ackReceived) return;
         if (!alive || draining) {
           restore();
-          dropPending();
+          flushPending();
           return;
         }
         send({ type: "stop" });

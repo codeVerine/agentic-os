@@ -389,10 +389,8 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     } catch {
       // Cleanup steps are already individually guarded.
     }
-    // Fire-and-forget: container removal above has run, and lease rollback below must not
-    // wait on spinner shutdown. The launchAgent wrapper awaits this same stop() promise
-    // after rollback, so diagnostics still flush before the caller sees the result.
-    void progress.stop();
+    // No spinner shutdown here: stop() is started only after lease rollback below, so
+    // neither container cleanup nor rollback can wait on (or be blocked by) the spinner.
   }
   if (failure !== undefined) {
     // Roll back only on established pre-start failure: setup threw before attach was called, or
@@ -402,6 +400,8 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     // by-then-dead activePid) stays recoverable via resume or worktree rm, though prune still
     // requires the worktree clean and merged.
     if (!attachCalled || attachRejected) await rollbackFreshWorktree(paths, key, project.root, target);
+    // After cleanup and rollback: now stop() may clear and flush pending diagnostics.
+    await progress.stop();
     throw failure;
   }
   return exitCode;
