@@ -45,7 +45,8 @@ export function spawnGit(
   args: readonly string[],
   options: SpawnSyncOptionsWithStringEncoding = { encoding: "utf8" },
 ): SpawnSyncReturns<string> {
-  return spawnSync("git", args, { ...options, env: { ...process.env, ...options.env, ...hookSafeGitEnv() } });
+  // A generous buffer: path listings of large trees exceed spawnSync's 1 MiB default.
+  return spawnSync("git", args, { maxBuffer: 128 * 1024 * 1024, ...options, env: { ...process.env, ...options.env, ...hookSafeGitEnv() } });
 }
 
 export interface GitResult {

@@ -29,6 +29,7 @@ import { confirmPrompt } from "./imageUpdate.ts";
 import {
   type AosPaths,
   assertInitialised,
+  assertProjectOutsideHome,
   assertStateOutsideProjectMounts,
   gitCommonDir,
   locateProject,
@@ -43,6 +44,7 @@ import {
   HOST_REMOTE_NAME,
   readSessionHeadBranch,
   readSessionTip,
+  objectDirs,
   type SessionGit,
   sessionGitMounts,
   syncSession,
@@ -62,11 +64,25 @@ const HEARTBEAT_MODULE =
 export const GIT_INIT_FLAG = "--git-init";
 /** aos's own launch flags, removed before the rest go to the agent CLI. */
 export function splitLaunchFlags(rawArgs: readonly string[]): { here: boolean; gitInit: boolean; agentArgs: string[] } {
-  return {
-    here: rawArgs.includes("--here"),
-    gitInit: rawArgs.includes(GIT_INIT_FLAG),
-    agentArgs: rawArgs.filter((arg) => arg !== "--here" && arg !== GIT_INIT_FLAG),
-  };
+  // Only tokens before the `--` separator are aos's own flags; anything after it is agent data,
+  // even when it spells `--here` or `--git-init`.
+  let here = false;
+  let gitInit = false;
+  let afterSeparator = false;
+  const agentArgs: string[] = [];
+  for (const arg of rawArgs) {
+    if (!afterSeparator && arg === "--") {
+      afterSeparator = true;
+      agentArgs.push(arg);
+    } else if (!afterSeparator && arg === "--here") {
+      here = true;
+    } else if (!afterSeparator && arg === GIT_INIT_FLAG) {
+      gitInit = true;
+    } else {
+      agentArgs.push(arg);
+    }
+  }
+  return { here, gitInit, agentArgs };
 }
 
 /** Splits streamed text into complete lines, carrying a trailing partial line to the next chunk. */
@@ -109,6 +125,8 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   });
   const project = locateProject(options.cwd);
   assertCommittedGitRepo(project);
+  // Before any worktree lease or GitHub access: a home-folder repository must never be leased.
+  assertProjectOutsideHome(project.root);
 
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
   for (const defaults of spec.autonomyDefaults) applyDefaults(agentDir, defaults);
@@ -155,10 +173,14 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     }
     // A worktree session mounts its own git directory instead of the shared one, so that is what git must trust.
     const sharedGitDir = sharedGitDirMount(target.hostRoot);
-    assertStateOutsideProjectMounts([paths.root, paths.secrets, paths.run, paths.gitdirs], [
-      target.hostRoot,
-      ...(sharedGitDir === undefined ? [] : [sharedGitDir]),
-    ]);
+    assertStateOutsideProjectMounts(
+      [paths.root, paths.secrets, paths.run, paths.gitdirs, paths.worktrees, paths.githubRepos],
+      [target.hostRoot, ...(sharedGitDir === undefined ? [] : [sharedGitDir]), ...objectDirs(commonDir)],
+      {
+        allowedUnder: [paths.projects],
+        reversePaths: [paths.secrets, paths.run, paths.gitdirs, paths.worktrees, paths.githubRepos],
+      },
+    );
     const safeDirectories = session
       ? [sandboxProjectRoot, session.gitDir]
       : sharedGitDir === undefined

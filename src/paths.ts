@@ -74,38 +74,83 @@ export function assertInitialised(paths: AosPaths): void {
 }
 
 /**
+ * Canonical spelling of `path`: through its existing ancestors, so symlinked spellings of the
+ * same directory are still caught even when the tail does not exist yet.
+ */
+export function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  const missing: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
  * Refuses private state paths inside a project mount (the checkout, a linked worktree's shared
  * Git directory) that a session mounts read-write: a nested state root (AOS_ROOT under the
  * project), or a private child such as secrets/run/gitdirs symlinked into the project, would be
  * exposed through that mount and defeat the dedicated private mounts. Every path is canonicalized
  * through its existing ancestors, so symlinked spellings of the same directory are still caught.
+ *
+ * Overlap is refused in both directions: a mount that is itself inside a private state directory
+ * (for example a project folder below a symlinked `secrets/`) exposes that state just as surely.
+ * {@link options.allowedUnder} exempts mounts strictly below an allowed root (the `projects/`
+ * folder) only for a state path that is a strict ancestor of that root; private state keeps
+ * priority, and callers pass only the private directories in `reversePaths` when the state root
+ * itself must not be reverse-checked (leased worktrees live under it).
  */
-export function assertStateOutsideProjectMounts(statePaths: readonly string[], mountRoots: readonly string[]): void {
-  const canonical = (path: string): string => {
-    const absolute = resolve(path);
-    const missing: string[] = [];
-    let current = absolute;
-    for (;;) {
-      try {
-        return join(realpathSync(current), ...missing.reverse());
-      } catch {
-        const parent = dirname(current);
-        if (parent === current) return absolute;
-        missing.push(basename(current));
-        current = parent;
-      }
-    }
-  };
-  const roots = mountRoots.map(canonical);
+export function assertStateOutsideProjectMounts(
+  statePaths: readonly string[],
+  mountRoots: readonly string[],
+  options: { readonly allowedUnder?: readonly string[]; readonly reversePaths?: readonly string[] } = {},
+): void {
+  const roots = mountRoots.map(canonicalPath);
+  const allowed = (options.allowedUnder ?? []).map(canonicalPath);
+  const reverse = new Set((options.reversePaths ?? statePaths).map(canonicalPath));
   for (const statePath of statePaths) {
-    const resolved = canonical(statePath);
+    const resolved = canonicalPath(statePath);
     for (const root of roots) {
       if (resolved === root || resolved.startsWith(root + sep)) {
         throw new AosError(
           `The aos state path ${statePath} is inside a project checkout or mounted Git directory (${root}) that a session mounts read-write: the agent could reach it through that mount, including secrets. Point the state root (AOS_ROOT) and its directories outside the project mounts.`,
         );
       }
+      if (reverse.has(resolved) && (root === resolved || root.startsWith(resolved + sep))) {
+        const exempt = allowed.some((allowedRoot) => root.startsWith(allowedRoot + sep) && allowedRoot.startsWith(resolved + sep) && allowedRoot !== resolved);
+        if (!exempt) {
+          throw new AosError(
+            `The project path ${root} is inside the aos state path ${statePath}: an agent mounted there could reach private aos state, including secrets. Point the state root (AOS_ROOT) and its directories outside the project mounts, or use a project folder outside ${statePath}.`,
+          );
+        }
+      }
     }
+  }
+}
+
+/**
+ * Refuses a resolved project root that is the home folder or an ancestor of it. A committed home
+ * repository would otherwise be leased for a worktree (which writes a branch into it) and its tracked
+ * home files exposed to the agent; the state-mount check cannot see that once a worktree is leased.
+ */
+export function assertProjectOutsideHome(root: string, home: string = homedir()): void {
+  let realHome = home;
+  try {
+    realHome = realpathSync(home);
+  } catch {
+    // Fall back to the plain path.
+  }
+  if (root === "/" || root === realHome || realHome.startsWith(root + sep)) {
+    throw new AosError(
+      `The project ${root} is your home folder or a folder above it, so aos will not launch there: an agent would get access to your home directory. Make a project folder inside your home folder, go into it, and run the command again.`,
+    );
   }
 }
 
