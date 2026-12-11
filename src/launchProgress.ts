@@ -1,6 +1,5 @@
-import { spawnSync, spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { basename } from "node:path";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -55,18 +54,6 @@ export function spinnerLine(state: SpinnerState): string {
   return Array.from(line).length > max ? Array.from(line).slice(0, max).join("") : line;
 }
 
-/**
- * Erase sequence for a frame drawn `previousLength` code points wide on a terminal now
- * `columns` wide. A resize can rewrap the old frame onto several rows, and one erase-line
- * only clears the row the cursor is on, so walk up erasing each row of the old frame.
- */
-export function frameClearSequence(previousLength: number, columns: number): string {
-  const width = Math.max(1, columns);
-  const rows = previousLength <= 0 ? 1 : Math.ceil(previousLength / width);
-  if (rows <= 1) return CLEAR_LINE;
-  return CLEAR_LINE + "\x1b[1A\r\x1b[2K".repeat(rows - 1);
-}
-
 /** The message for a raw stdin line, or undefined when the line is not a valid ProgressMessage. */
 export function parseProgressMessage(line: string): ProgressMessage | undefined {
   let value: unknown;
@@ -101,73 +88,6 @@ export function progressEnabled(
   env: NodeJS.ProcessEnv,
 ): boolean {
   return stdout.isTTY === true && stderr.isTTY === true && env.TERM !== "dumb";
-}
-
-/** Parses `ps -o tpgid=,pgid=,tty=` output for one pid; undefined when it is not that shape. */
-export function parsePsForeground(
-  output: string,
-): { readonly tpgid: number; readonly pgid: number; readonly tty: string } | undefined {
-  const parts = output.trim().split(/\s+/).filter(Boolean);
-  if (parts.length !== 3) return undefined;
-  const tpgid = Number(parts[0]);
-  const pgid = Number(parts[1]);
-  const tty = parts[2];
-  return tty !== undefined && Number.isInteger(tpgid) && Number.isInteger(pgid) ? { tpgid, pgid, tty } : undefined;
-}
-
-/**
- * True only when the process group is the foreground group of the controlling terminal named
- * `tty` and both outputs are that terminal. `?` (no controlling terminal) never qualifies.
- */
-export function foregroundOwned(
-  pids: { readonly tpgid: number; readonly pgid: number; readonly tty: string },
-  stdoutTty: string | undefined,
-  stderrTty: string | undefined,
-): boolean {
-  return (
-    pids.tpgid > 0 &&
-    pids.tpgid === pids.pgid &&
-    pids.tty !== "?" &&
-    stdoutTty === pids.tty &&
-    stderrTty === pids.tty
-  );
-}
-
-/**
- * The system ps by absolute path only. The CLI keeps the caller's PATH, which a project
- * directory can head, and this probe runs on the host before launch validation; a bare `ps`
- * must never be selected from that PATH. Undefined means: no probe, no spinner.
- */
-export function findTrustedPs(): string | undefined {
-  return ["/bin/ps", "/usr/bin/ps"].find((path) => existsSync(path));
-}
-
-const outputTtyName = (fd: number): string | undefined => {
-  try {
-    return basename(realpathSync(`/dev/fd/${fd}`));
-  } catch {
-    return undefined;
-  }
-};
-
-/**
- * True only when this process runs in the foreground process group of its controlling
- * terminal and stdout and stderr are that same terminal. A background launch, or outputs
- * redirected to another terminal, must not erase rows in a terminal the launch does not own.
- * Fails closed: any doubt (no trusted ps, unparseable output, unknown tty) means no spinner
- * and unchanged output.
- */
-export function ownsForegroundTerminal(): boolean {
-  try {
-    const ps = findTrustedPs();
-    if (!ps) return false;
-    const result = spawnSync(ps, ["-o", "tpgid=,pgid=,tty=", "-p", String(process.pid)], { encoding: "utf8", timeout: 2_000 });
-    if (result.status !== 0 || typeof result.stdout !== "string") return false;
-    const pids = parsePsForeground(result.stdout);
-    return pids !== undefined && foregroundOwned(pids, outputTtyName(1), outputTtyName(2));
-  } catch {
-    return false;
-  }
 }
 
 export interface LaunchProgress {
@@ -211,7 +131,7 @@ interface PendingNote {
 
 export function startLaunchProgress(options: LaunchProgressOptions = {}): LaunchProgress {
   const enabled =
-    options.enabled ?? (progressEnabled(process.stdout, process.stderr, options.env ?? process.env) && ownsForegroundTerminal());
+    options.enabled ?? progressEnabled(process.stdout, process.stderr, options.env ?? process.env);
   if (!enabled) return NOOP_PROGRESS;
   try {
     // fd 3 is the child's confirmation channel: one "note:<seq>" per printed diagnostic and a
@@ -238,7 +158,6 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     let alive = true;
     let ackReceived = false;
     let draining = false;
-    let parentCleared = false;
     let resolveAck: () => void = () => {};
     const ackPromise = new Promise<void>((resolve) => {
       resolveAck = resolve;
@@ -264,7 +183,16 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     });
     const exited = (async () => {
       await rawExited;
-      await Promise.race([statusClosed, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+      // Bounded wait for the status channel to drain; unref'd and cancelled on closure so a
+      // fast CLI failure never leaves a stray one-second timer holding the prompt.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_000);
+        timer.unref();
+        void statusClosed.then(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
       onChildGone();
     })();
     child.stdin?.on("error", () => {
@@ -295,25 +223,15 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
       }
     };
 
-    // Unexpected child death is not a confirmed clear: the child may have left a frame on the
-    // row. Clear it once here (this runs as an event, never in an exit listener), then print
-    // anything the child never confirmed. During stop() the stop path owns this instead.
+    // Unexpected child death: restore direct output and print anything the child never
+    // confirmed (the frame it may have left is cosmetic; no parent clear is attempted, so
+    // nothing here can block on the terminal beyond the diagnostics themselves). During
+    // stop() the stop path owns the flush instead.
     function onChildGone(): void {
-      if (ackReceived || draining) {
-        if (ackReceived) flushPending();
-        return;
-      }
-      restore();
-      if (!parentCleared) {
-        parentCleared = true;
-        try {
-          Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
-        } catch {
-          // Best effort only.
-        }
-      }
+      if (draining && !ackReceived) return;
+      if (!ackReceived) restore();
       flushPending();
-    };
+    }
 
     if (ackStream) {
       let buffer = "";
@@ -426,22 +344,20 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     };
 
     // Runs before any later exit listener (registered in startLaunchProgress, before
-    // cleanupOnExit). Two cases:
+    // cleanupOnExit). Never writes to the terminal: a write here could block on a paused
+    // terminal and delay the cleanup listeners registered after this one.
     // - Stop already draining: stdin is ended and no stop continuation will run after
-    //   process.exit(), so buffered notes would be stranded in the pending map. Restore
-    //   direct output and flush them now so exit cleanup diagnostics print.
+    //   process.exit(). Restore direct output (later cleanup diagnostics print direct)
+    //   and drop buffered notes rather than flushing them ahead of cleanup.
     // - Otherwise keep output redirected so later exit diagnostics reach the child in
     //   order, and tell the child to stop (it clears, drains queued notes, and exits at
-    //   stdin EOF when this process dies). The child writes the clear itself, so no
-    //   terminal write of ours can block the cleanup listeners registered after this one;
-    //   the draining flush above is the deliberate exception, for notes that have no
-    //   other path to the terminal.
+    //   stdin EOF when this process dies).
     const guardOnExit = (): void => {
       try {
         if (ackReceived) return;
         if (!alive || draining) {
           restore();
-          flushPending();
+          dropPending();
           return;
         }
         send({ type: "stop" });
@@ -482,17 +398,9 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
               }
             }
           } else if (outcome === "exited") {
-            // Child died without confirming: not a confirmed clear, so clear once here
-            // (a normal awaited path, never an exit listener), then flush.
+            // Child died without confirming its clear. Restore and flush pending
+            // diagnostics; any frame it left is cosmetic and no parent clear is attempted.
             restore();
-            if (!parentCleared) {
-              parentCleared = true;
-              try {
-                Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
-              } catch {
-                /* best effort */
-              }
-            }
             flushPending();
           } else {
             // Timeout: the child may be blocked writing to a paused terminal. Kill it,

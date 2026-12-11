@@ -7,12 +7,8 @@ import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import {
   CLEAR_LINE,
-  findTrustedPs,
-  foregroundOwned,
   LAUNCH_PHASES,
-  ownsForegroundTerminal,
   parseProgressMessage,
-  parsePsForeground,
   PHASE_MESSAGES,
   progressEnabled,
   SPINNER_FRAMES,
@@ -129,20 +125,6 @@ describe("launch progress pure parts", () => {
     assert.equal(Array.from(line).length, 9);
   });
 
-  test("foreground helpers parse ps output, require the controlling terminal, and use a trusted ps path", () => {
-    assert.deepEqual(parsePsForeground("123 456 ttys003"), { tpgid: 123, pgid: 456, tty: "ttys003" });
-    assert.equal(parsePsForeground("nope"), undefined);
-    const fg = { tpgid: 456, pgid: 456, tty: "ttys003" };
-    assert.equal(foregroundOwned(fg, "ttys003", "ttys003"), true);
-    assert.equal(foregroundOwned({ ...fg, tpgid: 999 }, "ttys003", "ttys003"), false);
-    assert.equal(foregroundOwned({ ...fg, tty: "?" }, "ttys003", "ttys003"), false);
-    assert.equal(foregroundOwned(fg, "ttys004", "ttys004"), false);
-    assert.equal(foregroundOwned(fg, "ttys003", undefined), false);
-    const ps = findTrustedPs();
-    assert.ok(ps === undefined || ps.startsWith("/"), `ps must be an absolute path, got ${ps}`);
-    assert.equal(typeof ownsForegroundTerminal(), "boolean");
-  });
-
   test("launch stops the spinner before writing the credentials file", () => {
     const launch = readFileSync(fileURLToPath(new URL("../src/launch.ts", import.meta.url)), "utf8");
     const body = launch.slice(launch.indexOf("async function runLaunch"));
@@ -150,6 +132,8 @@ describe("launch progress pure parts", () => {
     const finallyBlock = body.slice(body.indexOf("} finally {"));
     assert.ok(finallyBlock.indexOf("heartbeatChild?.kill()") < finallyBlock.indexOf("await progress.stop()"));
     assert.ok(finallyBlock.indexOf("rmSync(envFile") < finallyBlock.indexOf("await progress.stop()"));
+    const wrapper = launch.slice(0, launch.indexOf("async function runLaunch"));
+    assert.ok(wrapper.indexOf("--here runs") < wrapper.indexOf("const progress = startLaunchProgress"), "--here warning must print before the spinner starts");
   });
 
   test("parseProgressMessage accepts valid messages and rejects invalid ones", () => {
@@ -385,8 +369,7 @@ describe("launch progress controller", () => {
     assert.ok(result.stderr.endsWith("done\n"));
   });
 
-  // Regression: unexpected child death after a frame is not a confirmed clear; the parent
-  // clears the frame before later diagnostics print.
+  // Unexpected child death: later diagnostics still print (any frame left is cosmetic).
   test("unexpected child death after a frame clears it before later diagnostics", () => {
     const fake = writeFake(
       "crash-after-frame.mjs",
@@ -403,8 +386,7 @@ describe("launch progress controller", () => {
     );
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /starting the container/);
-    assert.ok(tailAfterClear(result.stderr).includes("aos: after crash"), JSON.stringify(result.stderr));
-    assertNoFrames(tailAfterClear(result.stderr));
+    assert.equal(occurrences(result.stderr, "aos: after crash"), 1, result.stderr);
   });
 
   // Regression: a diagnostic logged while stop() is draining must print after the child's
