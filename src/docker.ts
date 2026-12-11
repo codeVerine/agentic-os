@@ -8,7 +8,7 @@ import { AosError } from "./errors.ts";
 export const IMAGE = "aos-dev:local";
 /** Home directory of the image's agent user, where agent state and project mounts are placed. */
 export const SANDBOX_HOME = "/home/agent";
-const DOCKER_CONTEXT_DIR = fileURLToPath(new URL("../docker", import.meta.url));
+export const DOCKER_CONTEXT_DIR = fileURLToPath(new URL("../docker", import.meta.url));
 
 export interface HostIds {
   readonly uid: number;
@@ -83,19 +83,31 @@ export function dockerEndpoint(): string {
   return dockerEndpointId() ?? "default endpoint";
 }
 
-const CONTEXT_HASH_LABEL = "aos.context-hash";
+export const CONTEXT_HASH_LABEL = "aos.context-hash";
+export const AGENTS_LABEL = "aos.agents";
+export const AGENT_PINS_FILE = "agents.lock.json";
 
 /**
  * Hash of the files in the image build context, stamped on the image so a stale build is detected.
  * Skips hidden files and editor backups, which docker/.dockerignore also keeps out of the build.
  */
-export function contextHash(dir = DOCKER_CONTEXT_DIR): string {
+export function contextHash(dockerfile: string, dir = DOCKER_CONTEXT_DIR): string {
   const hash = createHash("sha256");
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!entry.isFile() || entry.name.startsWith(".") || entry.name.endsWith("~")) continue;
+    if (!entry.isFile() || entry.name.startsWith(".") || entry.name.endsWith("~") || entry.name === AGENT_PINS_FILE) continue;
     hash.update(`${entry.name}\0`).update(readFileSync(join(dir, entry.name))).update("\0");
   }
+  hash.update("generated Dockerfile\0").update(dockerfile);
   return hash.digest("hex");
+}
+
+const AGENT_LABEL_NAME = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+
+/** The agent names in an `aos.agents` label value, or undefined when it is missing or malformed. */
+export function parseAgentsLabel(value: string | undefined): string[] | undefined {
+  if (value === undefined || value === "") return undefined;
+  const parts = value.split(",");
+  return parts.every((part) => AGENT_LABEL_NAME.test(part)) ? parts : undefined;
 }
 
 export interface ImageConfig {
@@ -113,7 +125,7 @@ export function imageConfig(image = IMAGE): ImageConfig | undefined {
 export function imageProblem(
   config: ImageConfig | undefined,
   ids: HostIds,
-  expectedHash: string,
+  expectedHash: (agents: readonly string[]) => string | undefined,
   image = IMAGE,
 ): string | undefined {
   if (config === undefined) return `Image ${image} is not built. Run "aos image build" first.`;
@@ -121,21 +133,21 @@ export function imageProblem(
   if (user !== `${ids.uid}:${ids.gid}`) {
     return `Image ${image} runs as ${user || "root"}, but this Mac user is ${ids.uid}:${ids.gid}. Run "aos image build" again.`;
   }
-  if (config.Labels?.[CONTEXT_HASH_LABEL] !== expectedHash) {
+  const agents = parseAgentsLabel(config.Labels?.[AGENTS_LABEL]);
+  if (agents === undefined) {
+    return `Image ${image} has no agent list, so an older aos built it. Run "aos image build" again.`;
+  }
+  const expected = expectedHash(agents);
+  if (expected === undefined) {
+    return `Image ${image} has agents this aos does not know (${agents.join(", ")}). Run "aos image build" again.`;
+  }
+  if (config.Labels?.[CONTEXT_HASH_LABEL] !== expected) {
     return `Image ${image} was built from a different version of aos's docker/ directory. Run "aos image build" again.`;
   }
   return undefined;
 }
 
-export function assertImageMatchesHost(ids: HostIds, image = IMAGE): ImageConfig {
-  const config = imageConfig(image);
-  if (config === undefined) throw new AosError(`Image ${image} is not built. Run "aos image build" first.`);
-  const problem = imageProblem(config, ids, contextHash(), image);
-  if (problem) throw new AosError(problem);
-  return config;
-}
-
-export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
+export function buildImage(ids: HostIds, dockerfile: string, labels: Readonly<Record<string, string>>, extraArgs: readonly string[]): number {
   const result = spawnSync(
     "docker",
     [
@@ -145,14 +157,15 @@ export function buildImage(ids: HostIds, extraArgs: readonly string[]): number {
       `AGENT_UID=${ids.uid}`,
       "--build-arg",
       `AGENT_GID=${ids.gid}`,
-      "--label",
-      `${CONTEXT_HASH_LABEL}=${contextHash()}`,
+      ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
       "-t",
       IMAGE,
+      "-f",
+      "-",
       ...extraArgs,
       DOCKER_CONTEXT_DIR,
     ],
-    { stdio: "inherit" },
+    { stdio: ["pipe", "inherit", "inherit"], input: dockerfile },
   );
   if (result.error) throw new AosError(`docker build failed to start: ${result.error.message}`);
   return result.status ?? 1;
