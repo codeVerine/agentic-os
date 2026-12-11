@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { AosError } from "./errors.ts";
-import { readTextFileInside, withSyncFileLock, writePrivateFileAtomic } from "./fsutil.ts";
+import { lockPathForFile, readTextFileInside, withSyncFileLock, writePrivateFileAtomic } from "./fsutil.ts";
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
 export interface JsonObject {
@@ -41,9 +41,9 @@ export function fillMissing(existing: JsonObject, defaults: JsonObject): { merge
 
 export function applyDefaults(agentDir: string, defaults: DefaultsFile): void {
   const path = join(agentDir, defaults.file);
-  // Under the same lock addJsonListEntry takes for the same file, so a defaults write and a trust
-  // write from two launches cannot overwrite each other from stale snapshots.
-  withSyncFileLock(`${path}.lock`, () => applyDefaultsLocked(path, agentDir, defaults));
+  // Under the same host-only lock addJsonListEntry takes for the same file (in the temp dir, not
+  // beside the file in agent-writable state), so two launches cannot overwrite each other's writes.
+  withSyncFileLock(lockPathForFile(path), () => applyDefaultsLocked(path, agentDir, defaults));
 }
 
 function applyDefaultsLocked(path: string, agentDir: string, defaults: DefaultsFile): void {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,12 +25,14 @@ import {
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { dockerSync, DOCKER_CONTEXT_DIR, imageInspection, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
 import { imageLabels } from "../src/image.ts";
 import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
-import { AGENT_NAMES, AGENT_SPECS, agentSpec } from "../src/agents.ts";
+import { AGENT_NAMES, AGENT_SPECS, agentSpec, type AgentPin } from "../src/agents.ts";
 import { runDoctor } from "../src/doctor.ts";
-import { assertImageReady } from "../src/image.ts";
+import { assertImageReady, buildAgentImage } from "../src/image.ts";
+import { AGENT_PINS_FILE } from "../src/docker.ts";
+import { readAgentPins } from "../src/imageUpdate.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
 import { initCommittedRepo } from "./helpers.ts";
@@ -45,34 +47,51 @@ const callLog = join(base, "docker.log");
 mkdirSync(binDir);
 writeFileSync(
   join(binDir, "docker"),
-  `#!/bin/sh
-case "$1" in context) printf '%s\t%s' "\${FAKE_DOCKER_CONTEXT_NAME:-}" "\${FAKE_DOCKER_CONTEXT_HOST:-}"; exit 0 ;; esac
-echo "$@" >> "${callLog}"
-[ -n "$FAKE_DOCKER_RECORD_ENV" ] && echo "env:$HTTP_PROXY|$ANTHROPIC_API_KEY" >> "${callLog}"
-[ "$1" = "--context" ] && shift 2
-case "$1" in
-  exec) if [ -n "$FAKE_DOCKER_EXEC_SIGNAL" ]; then kill -s "$FAKE_DOCKER_EXEC_SIGNAL" $$; fi
-    exit "\${FAKE_DOCKER_EXEC_STATUS:-0}" ;;
-  ps) if [ -n "$FAKE_DOCKER_HANG" ]; then trap "" TERM; sleep 30; fi
-    if [ -n "$FAKE_DOCKER_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
-    printf '%s' "$FAKE_DOCKER_PS" ;;
-  rm) shift; status=0
-    for arg in "$@"; do
-      case "$arg" in
-        -*) ;;
-        "$FAKE_DOCKER_RM_FAIL") echo "Error: No such container: $arg" >&2; status=1 ;;
-        *) echo "$arg" ;;
-      esac
-    done
-    exit $status ;;
-  image) case "$*" in
-    *"{{.Id}}"*) if [ -n "$FAKE_DOCKER_IMAGE_GONE" ]; then exit 1; fi; printf '%s' "\${FAKE_DOCKER_IMAGE_ID:-sha256:fakeimageid}" ;;
-    *"{{json .}}"*) printf '{"Id":"%s","Config":%s}' "\${FAKE_DOCKER_IMAGE_ID:-sha256:fakeimageid}" "$FAKE_DOCKER_IMAGE_CONFIG" ;;
-    *) printf '%s' "$FAKE_DOCKER_IMAGE_CONFIG" ;;
-  esac ;;
-  version) printf '27.0.0' ;;
-esac
-`,
+  [
+    "#!/usr/bin/env node",
+    "const fs = require('fs');",
+    "const path = require('path');",
+    "const CALL_LOG = " + JSON.stringify(callLog) + ";",
+    "const argv = process.argv.slice(2);",
+    "if (argv[0] === 'context') { process.stdout.write((process.env.FAKE_DOCKER_CONTEXT_NAME || '') + '\\t' + (process.env.FAKE_DOCKER_CONTEXT_HOST || '')); process.exit(0); }",
+    "fs.appendFileSync(CALL_LOG, argv.join(' ') + '\\n');",
+    "if (process.env.FAKE_DOCKER_RECORD_ENV) fs.appendFileSync(CALL_LOG, 'env:' + (process.env.HTTP_PROXY || '') + '|' + (process.env.ANTHROPIC_API_KEY || '') + '\\n');",
+    "if (argv[0] === '--context') argv.splice(0, 2);",
+    "const cmd = argv[0];",
+    "const stateDir = process.env.FAKE_DOCKER_STATE || (function () { const d = process.env.TMPDIR ? path.join(process.env.TMPDIR, 'aos-fake-docker-state') : ''; return d && fs.existsSync(d) ? d : ''; })();",
+    "function loadImages() { try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'images.json'), 'utf8')); } catch { return {}; } }",
+    "function saveImages(images) { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(path.join(stateDir, 'images.json'), JSON.stringify(images)); }",
+    "function entryFor(ref, images) { if (images[ref]) return images[ref]; return Object.values(images).find(function (e) { return e.id === ref; }); }",
+    "function legacyEntry() { let config = {}; try { config = JSON.parse(process.env.FAKE_DOCKER_IMAGE_CONFIG || '{}'); } catch {} return { id: process.env.FAKE_DOCKER_IMAGE_ID || 'sha256:fakeimageid', config: config }; }",
+    "(async function () {",
+    "if (cmd === 'exec') { if (process.env.FAKE_DOCKER_EXEC_SIGNAL) { const s = process.env.FAKE_DOCKER_EXEC_SIGNAL; process.kill(process.pid, s.startsWith('SIG') ? s : 'SIG' + s); } process.exit(Number(process.env.FAKE_DOCKER_EXEC_STATUS || 0)); }",
+    "if (cmd === 'ps') { if (process.env.FAKE_DOCKER_HANG) { process.on('SIGTERM', function () {}); await new Promise(function (r) { setTimeout(r, 30000); }); } if (process.env.FAKE_DOCKER_PS_FAIL) { process.stderr.write('Error: daemon down\\n'); process.exit(1); } process.stdout.write(process.env.FAKE_DOCKER_PS || ''); process.exit(0); }",
+    "if (cmd === 'rm') { let status = 0; for (const arg of argv.slice(1)) { if (arg.startsWith('-')) continue; if (process.env.FAKE_DOCKER_RM_FAIL && arg === process.env.FAKE_DOCKER_RM_FAIL) { process.stderr.write('Error: No such container: ' + arg + '\\n'); status = 1; } else process.stdout.write(arg + '\\n'); } process.exit(status); }",
+    "if (cmd === 'version') { process.stdout.write('27.0.0'); process.exit(0); }",
+    "if (cmd === 'image' && argv[1] === 'inspect') {",
+    "  const ref = argv[2]; const fmt = argv[argv.indexOf('--format') + 1] || '';",
+    "  const images = stateDir ? loadImages() : {};",
+    "  if (fmt.indexOf('{{.Id}}') !== -1) { if (process.env.FAKE_DOCKER_IMAGE_GONE) process.exit(1); const e = entryFor(ref, images); if (e) { process.stdout.write(e.id); process.exit(0); } const legacy = legacyEntry(); if (ref === legacy.id || ref === 'aos-dev:local') { process.stdout.write(legacy.id); process.exit(0); } process.exit(1); }",
+    "  const entry = entryFor(ref, images) || legacyEntry();",
+    "  if (fmt.indexOf('.Config') !== -1) { process.stdout.write(JSON.stringify(entry.config)); } else { process.stdout.write(JSON.stringify({ Id: entry.id, Config: entry.config })); }",
+    "  process.exit(0);",
+    "}",
+    "if (cmd === 'image' && argv[1] === 'rm') { if (stateDir) { const images = loadImages(); delete images[argv[2]]; saveImages(images); } process.exit(0); }",
+    "if (cmd === 'tag') { const images = loadImages(); const e = entryFor(argv[1], images); if (!e) process.exit(1); images[argv[2]] = e; saveImages(images); process.exit(0); }",
+    "if (cmd === 'build') {",
+    "  const chunks = []; for await (const chunk of process.stdin) chunks.push(chunk); const dockerfile = Buffer.concat(chunks).toString('utf8');",
+    "  const labels = {}; let tag = '';",
+    "  for (let i = 1; i < argv.length; i++) { if (argv[i] === '--label') { const kv = argv[++i].split('='); labels[kv[0]] = kv.slice(1).join('='); } else if (argv[i] === '-t' || argv[i] === '--tag') { tag = argv[++i]; } else if (argv[i].startsWith('--label=')) { const kv = argv[i].slice(8).split('='); labels[kv[0]] = kv.slice(1).join('='); } else if (argv[i].startsWith('--tag=')) { tag = argv[i].slice(6); } }",
+    "  if (stateDir) { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(path.join(stateDir, 'last-dockerfile'), dockerfile); fs.writeFileSync(path.join(stateDir, 'build-started'), '1'); }",
+    "  let sleepMs = Number(process.env.FAKE_DOCKER_BUILD_SLEEP_MS || 0); if (!sleepMs && stateDir) { try { sleepMs = Number(fs.readFileSync(path.join(stateDir, 'sleep-ms'), 'utf8')); } catch {} } if (sleepMs > 0) await new Promise(function (r) { setTimeout(r, sleepMs); });",
+    "  if (process.env.FAKE_DOCKER_BUILD_FAIL) process.exit(1);",
+    "  if (stateDir) { let n = 0; try { n = Number(fs.readFileSync(path.join(stateDir, 'counter'), 'utf8')); } catch {} n++; fs.writeFileSync(path.join(stateDir, 'counter'), String(n)); const images = loadImages(); images[tag] = { id: 'sha256:fake' + n, config: { User: process.env.FAKE_DOCKER_IMAGE_USER || '', Labels: labels } }; saveImages(images); }",
+    "  process.exit(0);",
+    "}",
+    "process.exit(0);",
+    "})();",
+    "",
+  ].join("\n"),
 );
 chmodSync(join(binDir, "docker"), 0o755);
 // Captured before the fake docker shadows PATH, for the Docker-backed smoke test below.
@@ -102,6 +121,10 @@ beforeEach(() => {
   delete process.env.FAKE_DOCKER_RM_FAIL;
   delete process.env.FAKE_DOCKER_EXEC_STATUS;
   delete process.env.FAKE_DOCKER_EXEC_SIGNAL;
+  delete process.env.FAKE_DOCKER_STATE;
+  delete process.env.FAKE_DOCKER_BUILD_FAIL;
+  delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
+  delete process.env.FAKE_DOCKER_IMAGE_USER;
 });
 
 describe("removeLaunchContainers", () => {
@@ -881,6 +904,156 @@ describe("doctor agent rows", () => {
     assert.match(agyLine(lines()), /✓\s+agy/);
     assert.ok(lines().some((line) => line.includes("image") && line.includes("agents claude")), "image row lists agents");
     assert.ok(lines().some((line) => line.includes("command-code")), "later agent rows still printed");
+  });
+});
+
+describe("image transactions", () => {
+  const copyDockerDir = (name: string): string => {
+    const dir = join(base, name);
+    cpSync(DOCKER_CONTEXT_DIR, dir, { recursive: true });
+    return dir;
+  };
+  const fakeState = (name: string): string => {
+    const dir = join(base, name);
+    mkdirSync(dir, { recursive: true });
+    process.env.FAKE_DOCKER_STATE = dir;
+    process.env.FAKE_DOCKER_IMAGE_USER = `${hostIds().uid}:${hostIds().gid}`;
+    return dir;
+  };
+  const waitFor = async (path: string): Promise<void> => {
+    for (let i = 0; i < 200 && !existsSync(path); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(path), `timed out waiting for ${path}`);
+  };
+
+  test("update builds the new pins and publishes an image + lock that launch accepts", async () => {
+    const state = fakeState("txn-state");
+    const dockerDir = copyDockerDir("txn-docker");
+    const oldVersion = readAgentPins(dockerDir).get("claude")!.version;
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes(`@anthropic-ai/claude-code@${oldVersion}`));
+
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 0);
+
+    const built = readFileSync(join(state, "last-dockerfile"), "utf8");
+    assert.ok(built.includes("@anthropic-ai/claude-code@9.9.9"), "candidate built from the new pins");
+    assert.ok(!built.includes(`@anthropic-ai/claude-code@${oldVersion}`));
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9");
+    const ready = assertImageReady(hostIds(), agentSpec("claude"), dockerDir);
+    assert.equal(ready.id, imageInspection()!.id);
+    assert.notEqual(ready.id, seedId);
+    assert.equal(existsSync(join(dockerDir, ".agents.lock.aos-journal")), false);
+  });
+
+  test("a failed build publishes neither the new pins nor a new image", async () => {
+    const state = fakeState("txn-fail-state");
+    const dockerDir = copyDockerDir("txn-fail-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    process.env.FAKE_DOCKER_BUILD_FAIL = "1";
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 1);
+    delete process.env.FAKE_DOCKER_BUILD_FAIL;
+    assert.notEqual(readAgentPins(dockerDir).get("claude")!.version, "9.9.9");
+    assert.equal(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
+    assert.equal(existsSync(join(dockerDir, ".agents.lock.aos-journal")), false);
+    assert.ok(state);
+  });
+
+  test("a lock file edited during the build is kept and nothing is published", async () => {
+    const state = fakeState("txn-edit-state");
+    const dockerDir = copyDockerDir("txn-edit-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    rmSync(join(state, "build-started"), { force: true });
+    process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    const pending = buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates });
+    await waitFor(join(state, "build-started"));
+    const edited = JSON.stringify({ claude: { version: "8.8.8" } }, null, 2) + "\n";
+    writeFileSync(join(dockerDir, AGENT_PINS_FILE), edited);
+    await assert.rejects(pending, /changed during the build, so the new image was not published/);
+    delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
+    assert.equal(readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"), edited);
+    assert.equal(imageInspection()!.id, seedId);
+  });
+
+  test("a bad pin update is refused before any build starts", async () => {
+    const state = fakeState("txn-refuse-state");
+    const dockerDir = copyDockerDir("txn-refuse-docker");
+    const before = readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8");
+    await assert.rejects(
+      buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: new Map([["claude", { version: "1.0.0 && x" }]]) }),
+      /Refusing to pin claude/,
+    );
+    assert.equal(readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"), before);
+    assert.equal(existsSync(join(state, "last-dockerfile")), false);
+  });
+
+  test("a queued plain rebuild keeps the agents a concurrent build just added", async () => {
+    const state = fakeState("txn-queue-state");
+    const dockerDir = copyDockerDir("txn-queue-docker");
+    process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
+    const imageUrl = new URL("../src/image.ts", import.meta.url).href;
+    const dockerUrl = new URL("../src/docker.ts", import.meta.url).href;
+    const script = [
+      `import { buildAgentImage } from ${JSON.stringify(imageUrl)};`,
+      `import { hostIds } from ${JSON.stringify(dockerUrl)};`,
+      `await buildAgentImage(hostIds(), "default,agy", [], { dockerDir: process.env.AOS_TEST_DOCKER_DIR });`,
+    ].join("\n");
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, AOS_TEST_DOCKER_DIR: dockerDir },
+      stdio: "ignore",
+    });
+    const childExit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+    await waitFor(join(state, "build-started"));
+    // Blocks on the image lock until the child publishes its agy image, then resolves its own
+    // agent list from that image (taken inside the lock), so agy is retained.
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 0);
+    delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
+    assert.equal(await childExit, 0);
+    assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes("FROM base AS agent-agy"));
+    assert.ok(assertImageReady(hostIds(), agentSpec("agy"), dockerDir).id);
+  });
+
+  test("SIGINT and SIGTERM to the CLI stop its build child and exit 128+signal", async () => {
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const before = readAgentPins(DOCKER_CONTEXT_DIR).get("claude")!.version;
+    for (const [signal, expected] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+      // The CLI scrubs its host env, so the fake docker finds its state (and build sleep) via TMPDIR.
+      const caseTmp = join(base, `txn-cli-tmp-${signal}`);
+      const state = join(caseTmp, "aos-fake-docker-state");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "sleep-ms"), "30000");
+      const child = spawn(process.execPath, [cliPath, "image", "build"], {
+        env: { ...process.env, TMPDIR: caseTmp, AOS_ROOT: join(base, `txn-cli-root-${signal}`) },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "";
+      child.stdout?.on("data", (d) => (output += d));
+      child.stderr?.on("data", (d) => (output += d));
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child.on("close", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await waitFor(join(state, "build-started"));
+      child.kill(signal);
+      let rejectTimer: NodeJS.Timeout | undefined;
+      let result: { code: number | null; signal: NodeJS.Signals | null };
+      try {
+        result = await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            rejectTimer = setTimeout(() => reject(new Error(`CLI did not exit after ${signal}: ${output}`)), 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(rejectTimer);
+      }
+      assert.equal(result.code, expected, `${signal}: ${output}`);
+      assert.equal(result.signal, null);
+      assert.equal(readAgentPins(DOCKER_CONTEXT_DIR).get("claude")!.version, before);
+    }
   });
 });
 

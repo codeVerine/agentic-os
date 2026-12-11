@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec } from "../src/agents.ts";
 import { applyDefaults, fillMissing } from "../src/defaults.ts";
+import { lockPathForFile } from "../src/fsutil.ts";
 import { addJsonListEntry, trustCodexProject } from "../src/trust.ts";
 import { fileMode } from "./helpers.ts";
 
@@ -64,6 +65,18 @@ describe("applyDefaults", () => {
     writeFileSync(path, JSON.stringify({ defaultModel: "m" }));
     applyDefaults(agentDir, defaults);
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { defaultModel: "m", defaultProjectTrust: "always" });
+  });
+
+  test("a fifo planted at the settings lock path is refused instead of hanging the launch", () => {
+    const agentDir = join(dir, "fifo-lock");
+    mkdirSync(agentDir);
+    const lock = lockPathForFile(join(agentDir, "settings.json"));
+    execFileSync("mkfifo", [lock]);
+    try {
+      assert.throws(() => applyDefaults(agentDir, defaults), /not a regular lock file/);
+    } finally {
+      rmSync(lock, { force: true });
+    }
   });
 
   test("refuses to touch a file that is not a JSON object", () => {

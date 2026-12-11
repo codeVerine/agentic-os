@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, isAgentName, type AgentPin } from "./agents.ts";
-import { AGENTS_LABEL, AGENT_PINS_FILE, hostIds, IMAGE, imageConfig, parseAgentsLabel } from "./docker.ts";
-import { buildAgentImage, parseImageBuildArgs, resolveImageAgents } from "./image.ts";
+import { AGENT_PINS_FILE, hostIds, IMAGE } from "./docker.ts";
+import { buildAgentImage, parseImageBuildArgs } from "./image.ts";
 import { runDoctor } from "./doctor.ts";
 import { AosError } from "./errors.ts";
 import { replaceProcessEnv, aosHostEnv } from "./hostenv.ts";
@@ -11,7 +11,7 @@ import { launchAgent } from "./launch.ts";
 import { loginAgent } from "./login.ts";
 import { aosPaths, aosRoot } from "./paths.ts";
 import { installTreehouse, parseTreehouseInstallArgs, TREEHOUSE_PINNED_VERSION } from "./treehouse.ts";
-import { checkLatestVersions, confirmPrompt, formatUpdatePlan, readAgentPins, updateAgentPins } from "./imageUpdate.ts";
+import { checkLatestVersions, confirmPrompt, formatUpdatePlan, readAgentPins } from "./imageUpdate.ts";
 import { guardStatus, installGuard, removeGuard } from "./guard.ts";
 import { applyProtectionRuleset, parseRepoSlug } from "./ruleset.ts";
 import { mainCheckout } from "./git.ts";
@@ -155,13 +155,9 @@ async function main(argv: readonly string[]): Promise<number> {
 
 async function imageBuild(args: readonly string[]): Promise<number> {
   const { agents: requested, dockerArgs } = parseImageBuildArgs(args);
-  const current = parseAgentsLabel(imageConfig()?.Labels?.[AGENTS_LABEL]);
-  const { specs, dropped } = resolveImageAgents(requested, current);
-  for (const name of dropped) {
-    console.error(`aos: the current image has agent "${name}", which this aos does not know; leaving it out.`);
-  }
-  console.error(`aos: building ${IMAGE} with agents: ${specs.map((spec) => spec.name).join(", ")}`);
-  return await buildAgentImage(hostIds(), specs, dockerArgs);
+  // Agent-list resolution and the building/dropped notices happen inside buildAgentImage,
+  // under the image-build lock, so a queued rebuild sees the list its predecessor published.
+  return await buildAgentImage(hostIds(), requested, dockerArgs);
 }
 
 async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv): Promise<number> {
@@ -181,9 +177,7 @@ async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv):
     console.log(`aos: leaving ${AGENT_PINS_FILE} unchanged.`);
     return 0;
   }
-  const current = parseAgentsLabel(imageConfig()?.Labels?.[AGENTS_LABEL]);
-  const { specs } = resolveImageAgents(undefined, current);
-  return await updateAgentPins(updates, (signal) => buildAgentImage(hostIds(), specs, [], signal));
+  return await buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates });
 }
 
 try {
