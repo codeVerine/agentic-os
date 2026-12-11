@@ -41,6 +41,24 @@ describe("detectResumeIntent", () => {
     assert.equal(detectResumeIntent("opencode", ["--model", "gpt"]), false);
   });
 
+  test("command-code: -c/--continue, -r/--resume and --session", () => {
+    assert.equal(detectResumeIntent("command-code", ["-c"]), true);
+    assert.equal(detectResumeIntent("command-code", ["--continue"]), true);
+    assert.equal(detectResumeIntent("command-code", ["-r", "abc"]), true);
+    assert.equal(detectResumeIntent("command-code", ["--resume", "abc"]), true);
+    assert.equal(detectResumeIntent("command-code", ["--session=abc"]), true);
+    assert.equal(detectResumeIntent("command-code", ["--permission-mode", "plan"]), false);
+  });
+
+  test("agy: -c/--continue, -r/--resume and --conversation", () => {
+    assert.equal(detectResumeIntent("agy", ["-c"]), true);
+    assert.equal(detectResumeIntent("agy", ["--continue"]), true);
+    assert.equal(detectResumeIntent("agy", ["-r", "abc"]), true);
+    assert.equal(detectResumeIntent("agy", ["--resume", "abc"]), true);
+    assert.equal(detectResumeIntent("agy", ["--conversation", "abc"]), true);
+    assert.equal(detectResumeIntent("agy", ["--model", "x"]), false);
+  });
+
   test("pi: -c/--continue, -r/--resume, --session and --session-id", () => {
     assert.equal(detectResumeIntent("pi", ["-c"]), true);
     assert.equal(detectResumeIntent("pi", ["-r"]), true);
@@ -76,6 +94,22 @@ describe("extractExplicitSessionId", () => {
     assert.equal(extractExplicitSessionId("opencode", ["--session", "abc-123"]), "abc-123");
     assert.equal(extractExplicitSessionId("opencode", ["--session=abc-123"]), "abc-123");
     assert.equal(extractExplicitSessionId("opencode", ["-c"]), undefined);
+  });
+
+  test("command-code: the value of --resume, -r or --session", () => {
+    assert.equal(extractExplicitSessionId("command-code", ["--resume", "abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("command-code", ["-r", "abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("command-code", ["--session=abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("command-code", ["--session", "abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("command-code", ["-c"]), undefined);
+  });
+
+  test("agy: the value of --conversation, --resume or -r", () => {
+    assert.equal(extractExplicitSessionId("agy", ["--conversation", "abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("agy", ["--conversation=abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("agy", ["--resume", "abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("agy", ["-r", "abc-123"]), "abc-123");
+    assert.equal(extractExplicitSessionId("agy", ["--continue"]), undefined);
   });
 
   test("pi: the value after --session or --session-id", () => {
@@ -180,6 +214,13 @@ describe("findWorktreeForSession", () => {
   test("opencode: reported as unsupported rather than guessed at", async () => {
     const found = await findWorktreeForSession("opencode", "anything", join(base, "opencode-agent"), [], mainSandbox);
     assert.equal(found.kind, "unsupported");
+  });
+
+  test("command-code and agy: reported as unsupported rather than guessed at", async () => {
+    for (const agent of ["command-code", "agy"] as const) {
+      const found = await findWorktreeForSession(agent, "anything", join(base, `${agent}-agent`), [], mainSandbox);
+      assert.equal(found.kind, "unsupported", agent);
+    }
   });
 });
 

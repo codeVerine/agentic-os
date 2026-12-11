@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -15,7 +15,8 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AosError } from "./errors.ts";
 
@@ -93,6 +94,97 @@ function lockOwner(lockPath: string): string | undefined {
  * has stopped, and it is only released by the holder that wrote it, so a holder whose lock was broken
  * never removes its successor's.
  */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * A lock file for `filePath` in the user-private temp dir, keyed by the file's resolved path:
+ * host-only state an agent container cannot reach, unlike a lock beside a file in a state mount.
+ */
+export function lockPathForFile(filePath: string): string {
+  const key = createHash("sha256").update(resolve(filePath)).digest("hex");
+  return join(tmpdir(), `aos-file-lock-${key}.lock`);
+}
+
+/**
+ * Reads a lock owner without following symlinks or blocking on a fifo. Undefined when the lock
+ * vanished; throws AosError when the path exists but is not a regular readable file.
+ */
+function readLockOwner(lockPath: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(lockPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new AosError(`${lockPath} exists but is not a regular lock file; remove it and retry.`);
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new AosError(`${lockPath} exists but is not a regular lock file; remove it and retry.`);
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Acquires an exclusive lock file at `lockPath` synchronously, returning its release function. For
+ * short read-modify-write sections and for the image build: the holder is identified by pid, so a
+ * lock left by a killed process is taken over instead of blocking forever, and no renewal is
+ * needed while a build runs. Waits by polling without letting the event loop run. A lock path that
+ * exists but is not a readable regular file (fifo, directory, symlink) is refused outright.
+ */
+export function acquireSyncFileLock(lockPath: string, timeoutMs: number = LOCK_TIMEOUT_MS): () => void {
+  const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (Date.now() > deadline) throw new AosError(`Timed out waiting for another aos process to release ${lockPath}.`);
+    try {
+      writeFileSync(lockPath, token, { flag: "wx", mode: 0o600 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const owner = readLockOwner(lockPath);
+    if (owner === undefined) continue; // Vanished between create and read; retry at once.
+    const pid = Number(owner.split(" ")[0]);
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid)) {
+      try {
+        if (readLockOwner(lockPath) === owner) rmSync(lockPath, { force: true });
+      } catch {
+        // A successor took it first; the next round waits on theirs.
+      }
+      continue;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_POLL_MS);
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      if (readLockOwner(lockPath) === token) rmSync(lockPath, { force: true });
+    } catch {
+      // Already gone, or replaced by a successor after we were taken for dead: never remove theirs.
+    }
+  };
+}
+
+/** Runs `run` under `acquireSyncFileLock`, releasing it afterwards whatever `run` does. */
+export function withSyncFileLock<T>(lockPath: string, run: () => T, timeoutMs?: number): T {
+  const release = acquireSyncFileLock(lockPath, timeoutMs);
+  try {
+    return run();
+  } finally {
+    release();
+  }
+}
+
 export async function withFileLock<T>(lockPath: string, run: () => Promise<T>, staleMs: number = LOCK_STALE_MS): Promise<T> {
   const owner = randomBytes(16).toString("hex");
   const deadline = Date.now() + LOCK_TIMEOUT_MS;

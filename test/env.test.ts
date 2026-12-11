@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { AGENT_NAMES, AGENTS } from "../src/agents.ts";
+import { AGENT_NAMES, AGENT_SPECS, agentSpec } from "../src/agents.ts";
 import { dockerEndpointEnv, hostToolEnv, aosHostEnv, terminalEnv } from "../src/hostenv.ts";
 import { parseSecretsEnv, selectAgentEnv, unroutedKeys } from "../src/secrets.ts";
 
@@ -22,18 +22,18 @@ describe("selectAgentEnv", () => {
   );
 
   test("claude gets only Anthropic credentials", () => {
-    assert.deepEqual(selectAgentEnv(AGENTS.claude, secrets), {
+    assert.deepEqual(selectAgentEnv(agentSpec("claude"), secrets), {
       ANTHROPIC_API_KEY: "ant",
       CLAUDE_CODE_OAUTH_TOKEN: "oauth",
     });
   });
 
   test("codex gets OpenAI and OpenRouter keys", () => {
-    assert.deepEqual(selectAgentEnv(AGENTS.codex, secrets), { OPENAI_API_KEY: "oai", OPENROUTER_API_KEY: "or" });
+    assert.deepEqual(selectAgentEnv(agentSpec("codex"), secrets), { OPENAI_API_KEY: "oai", OPENROUTER_API_KEY: "or" });
   });
 
   test("opencode gets the provider and router keys but not the claude subscription token", () => {
-    assert.deepEqual(selectAgentEnv(AGENTS.opencode, secrets), {
+    assert.deepEqual(selectAgentEnv(agentSpec("opencode"), secrets), {
       ANTHROPIC_API_KEY: "ant",
       OPENAI_API_KEY: "oai",
       OPENROUTER_API_KEY: "or",
@@ -42,7 +42,7 @@ describe("selectAgentEnv", () => {
   });
 
   test("an [agent] section adds keys for that agent and overrides shared values", () => {
-    assert.deepEqual(selectAgentEnv(AGENTS.pi, secrets), {
+    assert.deepEqual(selectAgentEnv(agentSpec("pi"), secrets), {
       ANTHROPIC_API_KEY: "ant",
       OPENAI_API_KEY: "oai",
       OPENROUTER_API_KEY: "or-pi",
@@ -50,13 +50,23 @@ describe("selectAgentEnv", () => {
       TOKENROUTER_API_KEY: "tr",
     });
     for (const name of AGENT_NAMES.filter((agent) => agent !== "pi")) {
-      assert.equal(selectAgentEnv(AGENTS[name], secrets).TOKENROUTER_API_KEY, undefined, name);
+      assert.equal(selectAgentEnv(agentSpec(name), secrets).TOKENROUTER_API_KEY, undefined, name);
     }
+  });
+
+  test("command-code gets only COMMAND_CODE_API_KEY of the shared keys", () => {
+    const s = parseSecretsEnv("COMMAND_CODE_API_KEY=cc\nGEMINI_API_KEY=g\nGOOGLE_GEMINI_BASE_URL=https://x\nANTHROPIC_API_KEY=a\n");
+    assert.deepEqual(selectAgentEnv(agentSpec("command-code"), s), { COMMAND_CODE_API_KEY: "cc" });
+  });
+
+  test("agy gets GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL only", () => {
+    const s = parseSecretsEnv("COMMAND_CODE_API_KEY=cc\nGEMINI_API_KEY=g\nGOOGLE_GEMINI_BASE_URL=https://x\nANTHROPIC_API_KEY=a\n");
+    assert.deepEqual(selectAgentEnv(agentSpec("agy"), s), { GEMINI_API_KEY: "g", GOOGLE_GEMINI_BASE_URL: "https://x" });
   });
 
   test("shared keys no agent knows are reported", () => {
     const withTypo = parseSecretsEnv("OPENROUTER_API_KEY=or\nOPENROUTR_API_KEY=typo\n[pi]\nCUSTOM=1\n");
-    assert.deepEqual(unroutedKeys(withTypo, AGENT_NAMES.map((name) => AGENTS[name])), ["OPENROUTR_API_KEY"]);
+    assert.deepEqual(unroutedKeys(withTypo, AGENT_SPECS), ["OPENROUTR_API_KEY"]);
   });
 });
 

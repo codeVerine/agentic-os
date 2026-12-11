@@ -96,6 +96,10 @@ Mac                                                  Container (aos session)
 | `~/AgenticOS/state/developer-tools/<toolchain>` | read-write, shared by every project and agent (see [Other protections](#other-protections)) |
 | aos state, secrets of other agents, the rest of `~/AgenticOS/state/` | not mounted |
 
+aos writes into an agent's state only directly inside a state mount root, which the container cannot
+swap for a symlink (a mount root cannot be renamed), under a file lock, with no-symlink reads and
+atomic writes.
+
 ## Hooks and hook managers
 
 Hooks and hook configuration stay writable and session-local, and the repository's own hooks run in the
@@ -145,6 +149,18 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
   values with line breaks or NUL are refused (Docker would otherwise split them into a second variable), and
   a line over 64 KiB is refused (Docker's `--env-file` parser limit). No project env file is read by aos's
   Docker layer, so a key in a project's `.sandcastle/.env` cannot enter the container from that route.
+- **Agent CLIs in the image.** `aos` generates the Dockerfile from `docker/Dockerfile.template` and
+  pipes it to `docker build` on stdin; it is never written to disk, and only values matching fixed
+  patterns (names, commands, packages, versions, URLs, SHA-512s, env pairs) reach it, so no spec or
+  pin value can change the Dockerfile's structure. The setuid/setgid strip stays the last root step,
+  after every agent install. Agent files under `/opt/aos/agents/` and their `/usr/local/bin` links are
+  root-owned, and the shared developer tool directory stays last on `PATH`, so it cannot shadow an
+  agent CLI. Pins are exact npm versions, or a pinned archive URL and SHA-512 checked at build time
+  with `sha512sum -c`; `aos image update` fetches release manifests over HTTPS only and accepts only
+  URLs under the vendor's release bucket. New agent software is opt-in in the image: Command Code
+  comes from npm like the others, and Antigravity is a closed-source Google binary from Google's
+  release bucket; both run as the agent user under the same hardening, and containers already have
+  network access, so features such as `agy remote-control` do not change the risk class.
 - **Mount sources the container cannot redirect.** Docker follows a symlink in a bind mount's host path. So aos
   never mounts a path that lies inside another read-write mount: the container could replace it with a
   symlink to any Mac directory, and the next launch would mount that directory read-write. The shared

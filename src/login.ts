@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
 import { hardeningArgs, mountSpec, newLaunchId, PROXY_ENV_NAMES, SESSION_ENV_FILE, SESSION_ENV_MOUNT, writeEnvFile } from "./container.ts";
-import { assertImageMatchesHost, dockerSelectionArgs, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
+import { dockerSelectionArgs, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
+import { assertImageReady, assertImageStillAvailable } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { sandboxTuning } from "./hardening.ts";
@@ -27,7 +28,7 @@ export const LOGIN_LOADER_SCRIPT = `while IFS= read -r line; do case "$line" in 
 export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths: AosPaths, hostEnv: NodeJS.ProcessEnv): number {
   assertInitialised(paths);
   const ids = hostIds();
-  assertImageMatchesHost(ids);
+  const ready = assertImageReady(ids, spec);
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
 
   // Only the agent's configured proxy variables join the login environment (never its API keys):
@@ -76,7 +77,7 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
       mountSpec({ hostPath: sessionEnvDir, sandboxPath: SESSION_ENV_MOUNT }),
       "--entrypoint",
       "/bin/sh",
-      IMAGE,
+      ready.id,
       "-c",
       LOGIN_LOADER_SCRIPT,
       "aos",
@@ -88,6 +89,7 @@ export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths:
 
     console.error(`aos: logging in ${spec.name} inside ${IMAGE}; login state is saved in ${agentDir}`);
     if (loginArgs.length === 0) console.error(`aos: ${spec.loginHint}`);
+    assertImageStillAvailable(ready);
     result = spawnSync("docker", [...dockerSelectionArgs(), ...args], { stdio: "inherit", env: { ...process.env, ...containerEnv } });
   } finally {
     try {

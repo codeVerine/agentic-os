@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { AGENT_NAMES, AGENTS, agentSpec, isAgentName } from "./agents.ts";
-import { buildImage, hostIds } from "./docker.ts";
+import { AGENT_NAMES, AGENT_SPECS, agentSpec, isAgentName, type AgentPin } from "./agents.ts";
+import { AGENT_PINS_FILE, hostIds, IMAGE } from "./docker.ts";
+import { buildAgentImage, parseImageBuildArgs } from "./image.ts";
 import { runDoctor } from "./doctor.ts";
 import { AosError } from "./errors.ts";
 import { replaceProcessEnv, aosHostEnv } from "./hostenv.ts";
@@ -10,7 +11,7 @@ import { launchAgent } from "./launch.ts";
 import { loginAgent } from "./login.ts";
 import { aosPaths, aosRoot } from "./paths.ts";
 import { installTreehouse, parseTreehouseInstallArgs, TREEHOUSE_PINNED_VERSION } from "./treehouse.ts";
-import { checkLatestVersions, confirmPrompt, formatUpdatePlan, readDockerfilePins, updateDockerfilePins } from "./imageUpdate.ts";
+import { checkLatestVersions, confirmPrompt, formatUpdatePlan, readAgentPins } from "./imageUpdate.ts";
 import { guardStatus, installGuard, removeGuard } from "./guard.ts";
 import { applyProtectionRuleset, parseRepoSlug } from "./ruleset.ts";
 import { mainCheckout } from "./git.ts";
@@ -23,7 +24,11 @@ const USAGE = `Usage: aos <command>
                                       optional projects/
   aos doctor [--clean]                Check Docker, the aos-dev image, and per-agent secrets;
                                       --clean removes stopped aos containers left by older sessions
-  aos image build [docker build args] Build the aos-dev:local image for this Mac user
+  aos image build [--agents=<list>] [docker build args]
+                                       Build aos-dev:local for this Mac user with the listed agents
+                                       (names, "default" or "all", comma-separated). Without
+                                       --agents: the agents of the current image, else the defaults
+                                       (${AGENT_SPECS.filter((spec) => spec.image.default).map((spec) => spec.name).join(", ")})
   aos image update [--check] [--yes]
                                        Check for newer agent CLIs, show what would change,
                                        and rebuild the image after confirmation
@@ -66,7 +71,7 @@ async function main(argv: readonly string[]): Promise<number> {
     return command === undefined ? 1 : 0;
   }
   if (isAgentName(command)) {
-    return launchAgent(AGENTS[command], rest, { paths, cwd: process.cwd(), hostEnv });
+    return launchAgent(agentSpec(command), rest, { paths, cwd: process.cwd(), hostEnv });
   }
   switch (command) {
     case "init":
@@ -88,9 +93,9 @@ async function main(argv: readonly string[]): Promise<number> {
     }
     case "image": {
       const [sub, ...args] = rest;
-      if (sub === "build") return buildImage(hostIds(), args);
+      if (sub === "build") return imageBuild(args);
       if (sub === "update") return imageUpdate(args, hostEnv);
-      throw new AosError("Usage: aos image build [docker build args] | aos image update [--check] [--yes]");
+      throw new AosError("Usage: aos image build [--agents=<list>] [docker build args] | aos image update [--check] [--yes]");
     }
     case "secrets": {
       const [sub, agent, ...args] = rest;
@@ -148,24 +153,31 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 }
 
+async function imageBuild(args: readonly string[]): Promise<number> {
+  const { agents: requested, dockerArgs } = parseImageBuildArgs(args);
+  // Agent-list resolution and the building/dropped notices happen inside buildAgentImage,
+  // under the image-build lock, so a queued rebuild sees the list its predecessor published.
+  return await buildAgentImage(hostIds(), requested, dockerArgs);
+}
+
 async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv): Promise<number> {
   const checkOnly = args.includes("--check");
   const assumeYes = args.includes("--yes");
   const unknown = args.filter((arg) => arg !== "--check" && arg !== "--yes");
   if (unknown.length > 0) throw new AosError("Usage: aos image update [--check] [--yes]");
-  const checks = checkLatestVersions(readDockerfilePins(), hostEnv);
+  const checks = checkLatestVersions(AGENT_SPECS, readAgentPins(), hostEnv);
   console.log(formatUpdatePlan(checks));
-  const updates = new Map(checks.filter((c) => c.updateAvailable).map((c) => [c.pin.pkg, c.latest as string]));
+  const updates = new Map<string, AgentPin>(checks.filter((c) => c.updateAvailable).map((c) => [c.name, c.latest as AgentPin]));
   if (updates.size === 0) {
     console.log("aos: agent CLIs are at their pinned versions.");
     return 0;
   }
   if (checkOnly) return 0;
-  if (!assumeYes && !(await confirmPrompt(`Update ${updates.size} agent CLI pin${updates.size === 1 ? "" : "s"} and rebuild aos-dev:local?`))) {
-    console.log("aos: leaving the Dockerfile unchanged.");
+  if (!assumeYes && !(await confirmPrompt(`Update ${updates.size} agent pin${updates.size === 1 ? "" : "s"} and rebuild ${IMAGE}?`))) {
+    console.log(`aos: leaving ${AGENT_PINS_FILE} unchanged.`);
     return 0;
   }
-  return updateDockerfilePins(updates, () => buildImage(hostIds(), []));
+  return await buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates });
 }
 
 try {

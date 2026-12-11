@@ -1,119 +1,186 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import type { AgentPin, AgentSpec } from "./agents.ts";
+import { acquireImageBuildLock, AGENT_PINS_FILE, DOCKER_CONTEXT_DIR, releaseImageBuildLock } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { hostToolEnv } from "./hostenv.ts";
 
-const DOCKER_DIR = fileURLToPath(new URL("../docker", import.meta.url));
+export const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+export const ARTIFACT_URL = /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._~%+-]+)+$/;
+export const SHA512 = /^[0-9a-f]{128}$/;
 
-export interface AgentCliPin {
-  readonly pkg: string;
-  readonly version: string;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Agent CLIs whose versions docker/Dockerfile pins. The Dockerfile is the only record of the versions. */
-export const AGENT_CLI_PACKAGES: readonly string[] = [
-  "@anthropic-ai/claude-code",
-  "@openai/codex",
-  "opencode-ai",
-  "@earendil-works/pi-coding-agent",
-];
-
-const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-
-function pinPattern(pkg: string): RegExp {
-  return new RegExp(`(${escapeRegExp(pkg)})@([^\\s\\\\]+)`);
+/** Validates one lock entry. Throws AosError naming `where` and the problem. */
+export function validatePin(value: unknown, where: string): AgentPin {
+  if (!isPlainObject(value)) throw new AosError(`${where}: must be a JSON object.`);
+  for (const key of Object.keys(value)) {
+    if (key !== "version" && key !== "artifacts") throw new AosError(`${where}: unexpected key "${key}".`);
+  }
+  const version = value.version;
+  if (typeof version !== "string" || !VERSION.test(version)) {
+    throw new AosError(`${where}: "${String(version)}" is not a version.`);
+  }
+  if (value.artifacts === undefined) return { version };
+  if (!isPlainObject(value.artifacts)) throw new AosError(`${where}: artifacts must hold amd64 and arm64.`);
+  const artifacts: Record<string, unknown> = value.artifacts;
+  for (const key of Object.keys(artifacts)) {
+    if (key !== "amd64" && key !== "arm64") throw new AosError(`${where}: unexpected artifact "${key}".`);
+  }
+  const readArtifact = (arch: string): { url: string; sha512: string } => {
+    const artifact = artifacts[arch];
+    if (!isPlainObject(artifact)) throw new AosError(`${where}: artifacts must hold amd64 and arm64.`);
+    for (const key of Object.keys(artifact)) {
+      if (key !== "url" && key !== "sha512") throw new AosError(`${where}: ${arch} artifact has unexpected key "${key}".`);
+    }
+    const { url, sha512 } = artifact;
+    if (typeof url !== "string" || !ARTIFACT_URL.test(url)) throw new AosError(`${where}: ${arch} url "${String(url)}" is not an https URL.`);
+    if (typeof sha512 !== "string" || !SHA512.test(sha512)) throw new AosError(`${where}: ${arch} sha512 "${String(sha512)}" is not a SHA-512.`);
+    return { url, sha512 };
+  };
+  return { version, artifacts: { amd64: readArtifact("amd64"), arm64: readArtifact("arm64") } };
 }
 
-/** The versions docker/Dockerfile pins now. */
-export function readDockerfilePins(dockerDir: string = DOCKER_DIR): AgentCliPin[] {
-  const path = join(dockerDir, "Dockerfile");
-  const content = readFileSync(path, "utf8");
-  return AGENT_CLI_PACKAGES.map((pkg) => {
-    const version = pinPattern(pkg).exec(content)?.[2];
-    if (!version) throw new AosError(`${pkg} is not pinned in ${path}; update the Dockerfile by hand.`);
-    return { pkg, version };
-  });
+/** All pins of docker/agents.lock.json, validated. */
+export function readAgentPins(dockerDir: string = DOCKER_CONTEXT_DIR): ReadonlyMap<string, AgentPin> {
+  const path = join(dockerDir, AGENT_PINS_FILE);
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    throw new AosError(`${path} is missing or unreadable (${(error as Error).message}).`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new AosError(`${path} is not valid JSON (${(error as Error).message}).`);
+  }
+  if (!isPlainObject(parsed)) throw new AosError(`${path} must hold a JSON object.`);
+  const pins = new Map<string, AgentPin>();
+  for (const [name, value] of Object.entries(parsed)) pins.set(name, validatePin(value, `${path}: ${name}`));
+  return pins;
+}
+
+/** The pin for `spec`, of the kind its install needs. */
+export function pinFor(spec: AgentSpec, pins: ReadonlyMap<string, AgentPin>, dockerDir: string = DOCKER_CONTEXT_DIR): AgentPin {
+  const path = join(dockerDir, AGENT_PINS_FILE);
+  const pin = pins.get(spec.name);
+  if (!pin) throw new AosError(`${spec.name} has no pin in ${path}. Add one (README, "Adding an agent").`);
+  const kind = spec.image.install.kind;
+  const hasArtifacts = "artifacts" in pin;
+  if ((kind === "npm" && hasArtifacts) || (kind === "archive" && !hasArtifacts)) {
+    throw new AosError(`${path}: ${spec.name} needs a ${kind} pin.`);
+  }
+  return pin;
+}
+
+/** Writes a file by staging beside it and renaming, so a reader never sees a partial file. */
+export function writePinsAtomic(path: string, text: string): void {
+  const staging = `${path}.aos-${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(staging, text, { mode: 0o644, flag: "wx" });
+    renameSync(staging, path);
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
+  }
+}
+
+/** The lock file text for `pins`: sorted by name, two-space JSON, trailing newline. */
+export function serializePins(pins: ReadonlyMap<string, AgentPin>): string {
+  const sorted: Record<string, AgentPin> = {};
+  for (const name of [...pins.keys()].sort()) sorted[name] = pins.get(name)!;
+  return `${JSON.stringify(sorted, null, 2)}\n`;
+}
+
+/** Writes the pins sorted by name, atomically, under the image-build lock. */
+export function writeAgentPins(pins: ReadonlyMap<string, AgentPin>, dockerDir: string = DOCKER_CONTEXT_DIR): void {
+  acquireImageBuildLock();
+  try {
+    writePinsAtomic(join(dockerDir, AGENT_PINS_FILE), serializePins(pins));
+  } finally {
+    releaseImageBuildLock();
+  }
 }
 
 export interface VersionCheck {
-  readonly pin: AgentCliPin;
-  readonly latest: string | undefined;
+  readonly name: string;
+  /** npm package name, or "release archive". */
+  readonly source: string;
+  readonly current: AgentPin;
+  readonly latest: AgentPin | undefined;
   readonly updateAvailable: boolean;
 }
 
 /**
- * Latest published version of each pinned package via the host's npm (undefined when offline or when npm
- * answers with something that is not a plain version). npm sees the user's registry, auth, CA and proxy
- * settings. `--global` and `cwd: "/"` keep it away from the current project's `.npmrc` and `package.json`: they
- * may be agent-written, and npm expands `${VAR}` in `.npmrc`, so a registry URL there could carry a host
- * credential to any server. `--no-json` keeps a user `json=true` from changing the output.
+ * Latest published version of each pinned agent (undefined when offline). npm agents are looked up via the
+ * host's npm: `--global` and `cwd: "/"` keep it away from the current project's `.npmrc` and `package.json`.
+ * Archive agents read their release manifest over HTTPS only.
  */
-export function checkLatestVersions(pins: readonly AgentCliPin[], env: NodeJS.ProcessEnv): VersionCheck[] {
-  const npmEnv = npmLookupEnv(env);
-  return pins.map((pin) => {
-    const result = spawnSync("npm", ["view", "--global", "--no-json", `${pin.pkg}@latest`, "version"], {
+export function checkLatestVersions(specs: readonly AgentSpec[], pins: ReadonlyMap<string, AgentPin>, env: NodeJS.ProcessEnv): VersionCheck[] {
+  return specs.map((spec) => {
+    const current = pinFor(spec, pins);
+    const install = spec.image.install;
+    if (install.kind === "archive") {
+      const fetched = install.latest((url) => fetchText(url, env));
+      let latest: AgentPin | undefined;
+      if (fetched !== undefined) {
+        try {
+          latest = validatePin(fetched, spec.name);
+        } catch {
+          latest = undefined;
+        }
+      }
+      return {
+        name: spec.name,
+        source: "release archive",
+        current,
+        latest,
+        updateAvailable: latest !== undefined && JSON.stringify(latest) !== JSON.stringify(current),
+      };
+    }
+    const result = spawnSync("npm", ["view", "--global", "--no-json", `${install.package}@latest`, "version"], {
       encoding: "utf8",
       timeout: 20_000,
       cwd: "/",
-      env: npmEnv,
+      env: npmLookupEnv(env),
     });
     const output = result.error || result.status !== 0 ? "" : result.stdout.trim();
-    const latest = VERSION.test(output) ? output : undefined;
-    return { pin, latest, updateAvailable: latest !== undefined && latest !== pin.version };
+    const latest: AgentPin | undefined = VERSION.test(output) ? { version: output } : undefined;
+    return {
+      name: spec.name,
+      source: install.package,
+      current,
+      latest,
+      updateAvailable: latest !== undefined && JSON.stringify(latest) !== JSON.stringify(current),
+    };
   });
 }
 
 export function formatUpdatePlan(checks: readonly VersionCheck[]): string {
   return checks
     .map((check) => {
-      if (check.latest === undefined) return `${check.pin.pkg}: ${check.pin.version} (could not check latest: npm offline?)`;
-      if (!check.updateAvailable) return `${check.pin.pkg}: ${check.pin.version} (up to date)`;
-      return `${check.pin.pkg}: ${check.pin.version} -> ${check.latest}`;
+      if (check.latest === undefined) return `${check.name} (${check.source}): ${check.current.version} (could not check latest: offline?)`;
+      if (!check.updateAvailable) return `${check.name} (${check.source}): ${check.current.version} (up to date)`;
+      return `${check.name} (${check.source}): ${check.current.version} -> ${check.latest.version}`;
     })
     .join("\n");
 }
 
-/**
- * Rewrites the pinned versions in docker/Dockerfile. Only touches the `pkg@version` tokens of
- * the global npm install, so agent renames still fail loudly instead of silently not updating.
- */
-export function applyDockerfilePins(updates: ReadonlyMap<string, string>, dockerDir: string = DOCKER_DIR): void {
-  const path = join(dockerDir, "Dockerfile");
-  let content = readFileSync(path, "utf8");
-  for (const [pkg, version] of updates) {
-    if (!VERSION.test(version)) throw new AosError(`Refusing to pin ${pkg} to "${version}": not a version.`);
-    const pattern = pinPattern(pkg);
-    if (!pattern.test(content)) throw new AosError(`${pkg} is not pinned in ${path}; update the Dockerfile by hand.`);
-    content = content.replace(pattern, `$1@${version}`);
-  }
-  writeFileSync(path, content);
-}
-
-/**
- * Applies `updates`, then runs `build`. A failed or thrown build restores the previous Dockerfile: the image
- * labels carry a hash of docker/, so new pins without a matching image would make every launch refuse the
- * image that still works. A Dockerfile edited during the build is left as it is, so that edit is not lost.
- */
-export function updateDockerfilePins(updates: ReadonlyMap<string, string>, build: () => number, dockerDir: string = DOCKER_DIR): number {
-  const path = join(dockerDir, "Dockerfile");
-  const previous = readFileSync(path, "utf8");
-  applyDockerfilePins(updates, dockerDir);
-  const written = readFileSync(path, "utf8");
-  let status: number | undefined;
-  try {
-    status = build();
-    return status;
-  } finally {
-    if (status !== 0 && readFileSync(path, "utf8") === written) {
-      writeFileSync(path, previous);
-      console.error(`aos: the image build failed, so ${path} keeps its previous pins.`);
-    } else if (status !== 0) {
-      console.error(`aos: the image build failed and ${path} changed during the build, so it was not rolled back. Restore its pins by hand.`);
-    }
-  }
+/** curl GET over HTTPS only, host proxy and CA settings, 20 s limit. undefined on any failure. */
+export function fetchText(url: string, env: NodeJS.ProcessEnv): string | undefined {
+  const result = spawnSync("curl", ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "20", url], {
+    encoding: "utf8",
+    cwd: "/",
+    env: hostToolEnv("curl", env),
+  });
+  return !result.error && result.status === 0 ? result.stdout : undefined;
 }
 
 /**
@@ -128,15 +195,20 @@ export function npmLookupEnv(hostEnv: NodeJS.ProcessEnv, nodePath: string = proc
   return env;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 export async function confirmPrompt(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
-    const answer = await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve));
-    return answer.trim().toLowerCase() === "y" || answer.trim().toLowerCase() === "yes";
+    // EOF (stdin closed) answers no instead of leaving the await unsettled forever.
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (value: boolean): void => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      rl.on("close", () => done(false));
+      rl.question(`${question} [y/N] `, (answer) => done(answer.trim().toLowerCase() === "y" || answer.trim().toLowerCase() === "yes"));
+    });
   } finally {
     rl.close();
   }

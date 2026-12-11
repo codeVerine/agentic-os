@@ -1,8 +1,8 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { AGENT_SPECS } from "./agents.ts";
+import { AGENT_NAMES, AGENT_SPECS } from "./agents.ts";
 import {
-  contextHash,
+  AGENTS_LABEL,
   dockerEndpoint,
   dockerServerVersion,
   hostIds,
@@ -10,13 +10,16 @@ import {
   imageConfig,
   imageProblem,
   leftoverContainers,
+  parseAgentsLabel,
   removeContainers,
   runningLaunchContainers,
 } from "./docker.ts";
+import { addAgentCommand, expectedImageHash } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { githubSetup } from "./github.ts";
 import type { AosPaths } from "./paths.ts";
 import { EMPTY_SECRETS, missingLoginFiles, readSecretsEnv, type SecretsEnv, selectAgentEnv, unroutedKeys } from "./secrets.ts";
+import { readTextFileInside } from "./fsutil.ts";
 import { guardConfigPath, guardFileIntact } from "./guard.ts";
 import { describeTuning, sandboxTuning } from "./hardening.ts";
 import { isSupportedTreehouseVersion, resolveTreehouseCmd, TREEHOUSE_MIN_VERSION, TREEHOUSE_PINNED_VERSION, treehouseLocation, treehouseVersion } from "./treehouse.ts";
@@ -26,9 +29,10 @@ const MARK: Record<Level, string> = { ok: "✓", warn: "!", fail: "✗" };
 
 export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean } = {}): number {
   let failed = false;
+  const width = Math.max(10, ...AGENT_NAMES.map((name) => name.length));
   const report = (level: Level, label: string, detail: string): void => {
     if (level === "fail") failed = true;
-    console.log(`${MARK[level]} ${label.padEnd(10)} ${detail}`);
+    console.log(`${MARK[level]} ${label.padEnd(width)} ${detail}`);
   };
 
   const rootOk = existsSync(paths.secrets);
@@ -74,10 +78,18 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
     docker.version ? `server ${docker.version} via ${endpoint}` : `unreachable via ${endpoint}: ${docker.error}`,
   );
 
+  let imageAgents: readonly string[] | undefined;
   if (docker.version) {
     const config = imageConfig();
-    const problem = imageProblem(config, hostIds(), contextHash());
-    report(problem ? "fail" : "ok", "image", problem ?? `${IMAGE} (user ${config?.User})`);
+    let problem: string | undefined;
+    try {
+      problem = imageProblem(config, hostIds(), expectedImageHash);
+    } catch (error) {
+      if (!(error instanceof AosError)) throw error;
+      problem = error.message;
+    }
+    if (!problem) imageAgents = parseAgentsLabel(config?.Labels?.[AGENTS_LABEL]);
+    report(problem ? "fail" : "ok", "image", problem ?? `${IMAGE} (user ${config?.User}; agents ${(imageAgents ?? []).join(", ")})`);
 
     const running = runningLaunchContainers();
     if (running.length > 0) {
@@ -127,13 +139,41 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
 
   for (const spec of AGENT_SPECS) {
     const { name } = spec;
+    if (imageAgents && !imageAgents.includes(name)) {
+      report("ok", name, `not in the image; add it with "${addAgentCommand(imageAgents, name)}"`);
+      continue;
+    }
     const agentDir = join(paths.secrets, name);
     const loggedIn = missingLoginFiles(spec, agentDir).length === 0;
     const keys = Object.keys(selectAgentEnv(spec, secrets));
     const parts = [loggedIn ? "login saved" : "no login", keys.length > 0 ? `keys ${keys.join(", ")}` : "no keys"];
-    const ready = loggedIn || keys.length > 0;
-    report(ready ? "ok" : "warn", name, ready ? parts.join("; ") : `${parts.join("; ")}: run "aos secrets login ${name}" or add a key to ${paths.secretsEnv}`);
+    // Antigravity ignores GEMINI_API_KEY unless settings.json selects the Gemini provider, so a
+    // key alone (or a base URL alone) is configured, not usable: only a saved login, or the key
+    // with the provider setting, counts as ready.
+    const agyKeyUsable = name === "agy" && !loggedIn && keys.includes("GEMINI_API_KEY") && agyUsesGeminiKey(agentDir);
+    const ready = loggedIn || (name === "agy" ? agyKeyUsable : keys.length > 0);
+    const agySettings = join(agentDir, "antigravity-cli", "settings.json");
+    const hint =
+      name === "agy" && !loggedIn && !keys.includes("GEMINI_API_KEY")
+        ? `add GEMINI_API_KEY to ${paths.secretsEnv} with "modelProvider": "gemini" in ${agySettings}, or run "aos secrets login agy"`
+        : name === "agy" && !loggedIn && keys.length > 0 && !agyKeyUsable
+          ? `set "modelProvider": "gemini" in ${agySettings} or run "aos secrets login agy"`
+          : `run "aos secrets login ${name}" or add a key to ${paths.secretsEnv}`;
+    report(ready ? "ok" : "warn", name, ready ? parts.join("; ") : `${parts.join("; ")}: ${hint}`);
   }
 
   return failed ? 1 : 0;
+}
+
+/** Whether agy's settings select the Gemini API-key provider (`"modelProvider": "gemini"`). */
+function agyUsesGeminiKey(agentDir: string): boolean {
+  try {
+    const dir = join(agentDir, "antigravity-cli");
+    const text = readTextFileInside(dir, join(dir, "settings.json"));
+    if (text === undefined) return false;
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && (parsed as Record<string, unknown>).modelProvider === "gemini";
+  } catch {
+    return false;
+  }
 }

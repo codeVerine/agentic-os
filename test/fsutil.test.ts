@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { withFileLock } from "../src/fsutil.ts";
+import { lockPathForFile, withFileLock, withSyncFileLock } from "../src/fsutil.ts";
 
 describe("withFileLock", () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-fsutil-")));
@@ -34,5 +35,43 @@ describe("withFileLock", () => {
     const longAgo = new Date(Date.now() - 60_000);
     utimesSync(lock, longAgo, longAgo);
     assert.equal(await withFileLock(lock, async () => "taken", 200), "taken");
+  });
+});
+
+describe("withSyncFileLock", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-sync-lock-")));
+  after(() => rmSync(base, { recursive: true, force: true }));
+
+  test("runs under the lock and releases it", () => {
+    const lock = join(base, "held.lock");
+    assert.equal(withSyncFileLock(lock, () => 42), 42);
+    assert.equal(withSyncFileLock(lock, () => 43), 43);
+  });
+
+  test("a lock left by a dead pid is taken over", () => {
+    const lock = join(base, "dead.lock");
+    writeFileSync(lock, "999999 deadbeef");
+    assert.equal(withSyncFileLock(lock, () => "taken", 2000), "taken");
+  });
+
+  test("a fifo, directory, or dangling symlink at the lock path is refused, not waited on", () => {
+    const fifoLock = join(base, "fifo.lock");
+    execFileSync("mkfifo", [fifoLock]);
+    assert.throws(() => withSyncFileLock(fifoLock, () => 1, 2000), /not a regular lock file/);
+
+    const dirLock = join(base, "dir.lock");
+    mkdirSync(dirLock);
+    assert.throws(() => withSyncFileLock(dirLock, () => 1, 2000), /not a regular lock file/);
+
+    const linkLock = join(base, "link.lock");
+    symlinkSync(join(base, "nowhere"), linkLock);
+    assert.throws(() => withSyncFileLock(linkLock, () => 1, 2000), /not a regular lock file/);
+  });
+
+  test("lockPathForFile is stable and sits in the temp dir, not beside the file", () => {
+    const file = join(base, "secrets", "agy", "settings.json");
+    assert.equal(lockPathForFile(file), lockPathForFile(file));
+    assert.ok(lockPathForFile(file).startsWith(tmpdir()));
+    assert.notEqual(lockPathForFile(file), `${file}.lock`);
   });
 });
