@@ -354,7 +354,6 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
   } catch (error) {
     failure = error;
   } finally {
-    await progress.stop();
     heartbeatExpectedExit = true;
     try {
       heartbeatChild?.kill();
@@ -363,7 +362,8 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     }
     // The exec wrapper normally unlinked session.env before the agent started; this covers an exec that
     // never started, and runs before the git sync so no path keeps plaintext keys on disk. Each step is
-    // guarded so one failure cannot skip the rest.
+    // guarded so one failure cannot skip the rest. Heartbeat shutdown and env removal run before
+    // progress.stop(): they must not wait on the terminal, however the spinner shutdown goes.
     if (envFile) {
       try {
         rmSync(envFile, { force: true });
@@ -371,6 +371,7 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
         console.error(`aos: could not remove the session env file: ${(error as Error).message}`);
       }
     }
+    await progress.stop();
     try {
       await sync?.finish();
     } catch (error) {

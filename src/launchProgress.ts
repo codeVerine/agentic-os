@@ -1,5 +1,6 @@
 import { spawnSync, spawn } from "node:child_process";
-import { existsSync, fstatSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { basename } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -102,33 +103,68 @@ export function progressEnabled(
   return stdout.isTTY === true && stderr.isTTY === true && env.TERM !== "dumb";
 }
 
-/** Parses `ps -o tpgid=,pgid=` output for one pid; undefined when it is not two numbers. */
-export function parseForegroundPids(output: string): { readonly tpgid: number; readonly pgid: number } | undefined {
+/** Parses `ps -o tpgid=,pgid=,tty=` output for one pid; undefined when it is not that shape. */
+export function parsePsForeground(
+  output: string,
+): { readonly tpgid: number; readonly pgid: number; readonly tty: string } | undefined {
   const parts = output.trim().split(/\s+/).filter(Boolean);
-  if (parts.length !== 2) return undefined;
+  if (parts.length !== 3) return undefined;
   const tpgid = Number(parts[0]);
   const pgid = Number(parts[1]);
-  return Number.isInteger(tpgid) && Number.isInteger(pgid) ? { tpgid, pgid } : undefined;
-}
-
-/** True when two tty device numbers are the same terminal (either unknown counts as same). */
-export function sameTerminalDevice(a: number, b: number): boolean {
-  return a === 0 || b === 0 || a === b;
+  const tty = parts[2];
+  return tty !== undefined && Number.isInteger(tpgid) && Number.isInteger(pgid) ? { tpgid, pgid, tty } : undefined;
 }
 
 /**
- * True only when this process runs in the foreground process group of its terminal and stdout
- * and stderr are that same terminal. A background launch, or stderr redirected to another
- * terminal, must not erase rows in a terminal the launch does not own. Fails closed: any
- * doubt (no ps, unparseable output) means no spinner and unchanged output.
+ * True only when the process group is the foreground group of the controlling terminal named
+ * `tty` and both outputs are that terminal. `?` (no controlling terminal) never qualifies.
+ */
+export function foregroundOwned(
+  pids: { readonly tpgid: number; readonly pgid: number; readonly tty: string },
+  stdoutTty: string | undefined,
+  stderrTty: string | undefined,
+): boolean {
+  return (
+    pids.tpgid > 0 &&
+    pids.tpgid === pids.pgid &&
+    pids.tty !== "?" &&
+    stdoutTty === pids.tty &&
+    stderrTty === pids.tty
+  );
+}
+
+/**
+ * The system ps by absolute path only. The CLI keeps the caller's PATH, which a project
+ * directory can head, and this probe runs on the host before launch validation; a bare `ps`
+ * must never be selected from that PATH. Undefined means: no probe, no spinner.
+ */
+export function findTrustedPs(): string | undefined {
+  return ["/bin/ps", "/usr/bin/ps"].find((path) => existsSync(path));
+}
+
+const outputTtyName = (fd: number): string | undefined => {
+  try {
+    return basename(realpathSync(`/dev/fd/${fd}`));
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * True only when this process runs in the foreground process group of its controlling
+ * terminal and stdout and stderr are that same terminal. A background launch, or outputs
+ * redirected to another terminal, must not erase rows in a terminal the launch does not own.
+ * Fails closed: any doubt (no trusted ps, unparseable output, unknown tty) means no spinner
+ * and unchanged output.
  */
 export function ownsForegroundTerminal(): boolean {
   try {
-    if (!sameTerminalDevice(fstatSync(1).rdev, fstatSync(2).rdev)) return false;
-    const result = spawnSync("ps", ["-o", "tpgid=,pgid=", "-p", String(process.pid)], { encoding: "utf8", timeout: 2_000 });
+    const ps = findTrustedPs();
+    if (!ps) return false;
+    const result = spawnSync(ps, ["-o", "tpgid=,pgid=,tty=", "-p", String(process.pid)], { encoding: "utf8", timeout: 2_000 });
     if (result.status !== 0 || typeof result.stdout !== "string") return false;
-    const pids = parseForegroundPids(result.stdout);
-    return pids !== undefined && pids.tpgid > 0 && pids.tpgid === pids.pgid;
+    const pids = parsePsForeground(result.stdout);
+    return pids !== undefined && foregroundOwned(pids, outputTtyName(1), outputTtyName(2));
   } catch {
     return false;
   }
@@ -207,21 +243,45 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     const ackPromise = new Promise<void>((resolve) => {
       resolveAck = resolve;
     });
-    const exited = new Promise<void>((resolve) => {
+    // Process exit and status-channel closure are different events: Node can deliver `exit`
+    // before the last fd-3 bytes reach the data handler. `exited` waits for both (bounded),
+    // so ackReceived is accurate before anything is replayed or classified.
+    const rawExited = new Promise<void>((resolve) => {
       const done = (): void => {
         alive = false;
-        onChildGone();
         resolve();
       };
       child.once("exit", done);
       child.once("error", done);
     });
+    const statusClosed = new Promise<void>((resolve) => {
+      if (!ackStream) {
+        resolve();
+        return;
+      }
+      ackStream.once("end", resolve);
+      ackStream.once("close", resolve);
+    });
+    const exited = (async () => {
+      await rawExited;
+      await Promise.race([statusClosed, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+      onChildGone();
+    })();
     child.stdin?.on("error", () => {
       alive = false;
     });
 
     const pending = new Map<number, PendingNote>();
     let noteSeq = 0;
+
+    // Drop pending notes without writing: used on the stop timeout path, where the child is
+    // presumed blocked on the terminal and any write of ours could block the same way.
+    const dropPending = (): void => {
+      for (const note of pending.values()) {
+        if (note.done) process.nextTick(note.done);
+      }
+      pending.clear();
+    };
 
     const flushPending = (): void => {
       for (const note of [...pending.values()]) {
@@ -238,7 +298,7 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     // Unexpected child death is not a confirmed clear: the child may have left a frame on the
     // row. Clear it once here (this runs as an event, never in an exit listener), then print
     // anything the child never confirmed. During stop() the stop path owns this instead.
-    const onChildGone = (): void => {
+    function onChildGone(): void {
       if (ackReceived || draining) {
         if (ackReceived) flushPending();
         return;
@@ -366,16 +426,22 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     };
 
     // Runs before any later exit listener (registered in startLaunchProgress, before
-    // cleanupOnExit). Never writes to the terminal and never restores-then-prints here:
-    // keep output redirected so later exit diagnostics reach the child in order, tell the
-    // child to stop (it clears, drains queued notes, and exits at stdin EOF when this
-    // process dies). A terminal write here could block on a paused terminal and would
-    // delay the cleanup listeners registered after this one.
+    // cleanupOnExit). Two cases:
+    // - Stop already draining: stdin is ended and no stop continuation will run after
+    //   process.exit(), so buffered notes would be stranded in the pending map. Restore
+    //   direct output and flush them now so exit cleanup diagnostics print.
+    // - Otherwise keep output redirected so later exit diagnostics reach the child in
+    //   order, and tell the child to stop (it clears, drains queued notes, and exits at
+    //   stdin EOF when this process dies). The child writes the clear itself, so no
+    //   terminal write of ours can block the cleanup listeners registered after this one;
+    //   the draining flush above is the deliberate exception, for notes that have no
+    //   other path to the terminal.
     const guardOnExit = (): void => {
       try {
         if (ackReceived) return;
-        if (!alive) {
+        if (!alive || draining) {
           restore();
+          flushPending();
           return;
         }
         send({ type: "stop" });
@@ -429,9 +495,12 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
             }
             flushPending();
           } else {
-            // Timeout: the child may be blocked on a paused terminal. Kill it and require
-            // its exit as proof it cannot write again; make no terminal write of our own,
-            // which could block the same way. Restore and flush pending diagnostics.
+            // Timeout: the child may be blocked writing to a paused terminal. Kill it,
+            // wait (bounded) for confirmed exit as proof it cannot write again, and make
+            // no terminal write of our own: replaying pending diagnostics here could
+            // block on the same paused terminal and stall the cleanup that follows.
+            // Those buffered diagnostics are dropped on this path only; the launch
+            // cleanup in launch.ts's finally block runs before stop() is awaited there.
             try {
               child.kill("SIGKILL");
             } catch {
@@ -439,7 +508,7 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
             }
             await exitedWithin(1_000);
             restore();
-            flushPending();
+            dropPending();
           }
           process.off("exit", guardOnExit);
         })()),
