@@ -926,6 +926,7 @@ describe("image transactions", () => {
     mkdirSync(dir, { recursive: true });
     process.env.FAKE_DOCKER_STATE = dir;
     process.env.FAKE_DOCKER_IMAGE_USER = `${hostIds().uid}:${hostIds().gid}`;
+    process.env.XDG_CACHE_HOME = join(base, "txn-cache-home");
     return dir;
   };
   const waitFor = async (path: string): Promise<void> => {
@@ -997,9 +998,23 @@ describe("image transactions", () => {
     assert.equal(existsSync(join(state, "last-dockerfile")), false);
   });
 
-  test("a queued plain rebuild keeps the agents a concurrent build just added", async () => {
+  test("a plain build succeeds with a read-only docker directory (lock lives in per-user cache)", async () => {
+    fakeState("txn-ro-state");
+    const dockerDir = copyDockerDir("txn-ro-docker");
+    chmodSync(dockerDir, 0o555);
+    try {
+      assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    } finally {
+      chmodSync(dockerDir, 0o755);
+    }
+    assert.ok(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id);
+    assert.equal(existsSync(join(dockerDir, ".agents.lock.build.lock")), false);
+  });
+
+  test("a queued plain rebuild from a second checkout keeps the agents a concurrent build just added", async () => {
     const state = fakeState("txn-queue-state");
-    const dockerDir = copyDockerDir("txn-queue-docker");
+    const dockerDir = copyDockerDir("txn-queue-docker-a");
+    const dockerDirB = copyDockerDir("txn-queue-docker-b");
     process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
     const imageUrl = new URL("../src/image.ts", import.meta.url).href;
     const dockerUrl = new URL("../src/docker.ts", import.meta.url).href;
@@ -1016,11 +1031,13 @@ describe("image transactions", () => {
     await waitFor(join(state, "build-started"));
     // Blocks on the image lock until the child publishes its agy image, then resolves its own
     // agent list from that image (taken inside the lock), so agy is retained.
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 0);
+    // The parent builds from a second checkout's pin directory; the same per-user lock (inherited
+    // XDG_CACHE_HOME, despite different AOS_ROOT/TMPDIR/pin dir) serializes it behind the child.
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir: dockerDirB }), 0);
     delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
     assert.equal(await childExit, 0);
     assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes("FROM base AS agent-agy"));
-    assert.ok(assertImageReady(hostIds(), agentSpec("agy"), dockerDir).id);
+    assert.ok(assertImageReady(hostIds(), agentSpec("agy"), dockerDirB).id);
   });
 
   test("a crash between publishing pins and retagging is detected at launch with the rerun hint", async () => {
@@ -1039,8 +1056,11 @@ describe("image transactions", () => {
       () => assertImageReady(hostIds(), agentSpec("claude"), dockerDir),
       /different version of aos's docker\/ directory\. Run "aos image build" again/,
     );
-    // Safe to rerun: the same update now publishes a matching pair that launch accepts.
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 0);
+    // Documented recovery is a plain rebuild (aos image build): it builds the now-current pins
+    // and publishes a matching pair launch accepts, without changing the published pins. (Rerunning
+    // aos image update would no-op here: the pins are already current, yet the image is not.)
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 0);
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9", "plain rebuild did not change the published pins");
     assert.notEqual(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
     assert.ok(state);
   });
@@ -1056,7 +1076,7 @@ describe("image transactions", () => {
       writeFileSync(join(state, "sleep-ms"), "30000");
       writeFileSync(join(state, "child"), "1");
       const child = spawn(process.execPath, [cliPath, "image", "build"], {
-        env: { ...process.env, TMPDIR: caseTmp, AOS_ROOT: join(base, "txn-group-root-child") },
+        env: { ...process.env, TMPDIR: caseTmp, HOME: join(base, "txn-cli-home"), AOS_ROOT: join(base, "txn-group-root-child") },
         stdio: ["ignore", "pipe", "pipe"],
       });
       const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
@@ -1097,7 +1117,7 @@ describe("image transactions", () => {
       writeFileSync(join(state, "sleep-ms"), "30000");
       writeFileSync(join(state, "exit0-on-signal"), "1");
       const child = spawn(process.execPath, [cliPath, "image", "build"], {
-        env: { ...process.env, TMPDIR: caseTmp, AOS_ROOT: join(base, "txn-group-root-exit0") },
+        env: { ...process.env, TMPDIR: caseTmp, HOME: join(base, "txn-cli-home"), AOS_ROOT: join(base, "txn-group-root-exit0") },
         stdio: ["ignore", "pipe", "pipe"],
       });
       const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
@@ -1134,7 +1154,7 @@ describe("image transactions", () => {
       mkdirSync(state, { recursive: true });
       writeFileSync(join(state, "sleep-ms"), "30000");
       const child = spawn(process.execPath, [cliPath, "image", "build"], {
-        env: { ...process.env, TMPDIR: caseTmp, AOS_ROOT: join(base, `txn-cli-root-${signal}`) },
+        env: { ...process.env, TMPDIR: caseTmp, HOME: join(base, "txn-cli-home"), AOS_ROOT: join(base, `txn-cli-root-${signal}`) },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let output = "";

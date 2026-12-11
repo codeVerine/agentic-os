@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, isAgentName, type AgentPin, type AgentSpec } from "./agents.ts";
-import { acquireImageBuildLock, agentPinsLockPath, AGENTS_LABEL, AGENT_PINS_FILE, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, dockerSync, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, imageProblem, IMAGE, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
+import { acquireImageBuildLock, AGENTS_LABEL, AGENT_PINS_FILE, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, dockerSync, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, imageProblem, IMAGE, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
 import { generateDockerfile, TEMPLATE_FILE } from "./dockerfile.ts";
 import { AosError } from "./errors.ts";
 import { readAgentPins, serializePins, validatePin, VERSION, writePinsAtomic } from "./imageUpdate.ts";
@@ -178,8 +178,8 @@ export interface BuildAgentImageOptions {
  * verify its ID and labels, then publish: write the new pins atomically first, then retag the
  * candidate as the current image. There is no journal: if the process dies between the pin write
  * and the retag, the old image and new pins mismatch, the launch/login image check rejects it
- * fail-closed, and rerunning `aos image update` (safe to rerun) rebuilds and republishes a
- * matching pair. Until publication the previous image and pins stay active; a failed or cancelled
+ * fail-closed, and rerunning `aos image build` (which rebuilds from the published pins)
+ * republishes a matching pair. Until publication the previous image and pins stay active; a failed or cancelled
  * build publishes neither. Returns docker's exit status.
  */
 export async function buildAgentImage(
@@ -190,7 +190,7 @@ export async function buildAgentImage(
 ): Promise<number> {
   const dockerDir = options.dockerDir ?? DOCKER_CONTEXT_DIR;
   const lockFile = join(dockerDir, AGENT_PINS_FILE);
-  acquireImageBuildLock(agentPinsLockPath(dockerDir));
+  acquireImageBuildLock();
   try {
     const previousText = readFileSync(lockFile, "utf8");
     const snapshot = new Map(readAgentPins(dockerDir));

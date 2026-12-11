@@ -1,9 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { constants as signalConstants } from "node:os";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AosError } from "./errors.ts";
 import { acquireSyncFileLock } from "./fsutil.ts";
@@ -89,12 +89,18 @@ export function dockerEndpoint(): string {
 export const CONTEXT_HASH_LABEL = "aos.context-hash";
 export const AGENTS_LABEL = "aos.agents";
 export const AGENT_PINS_FILE = "agents.lock.json";
-/** Hidden writer-lock file sitting beside the pins file it protects (same dir, same installation). */
-export const AGENT_PINS_LOCK_FILE = ".agents.lock.build.lock";
 
-/** The writer-lock path for a docker directory: derived only from the pins file's own directory. */
-export function agentPinsLockPath(dockerDir: string): string {
-  return join(dockerDir, AGENT_PINS_LOCK_FILE);
+/**
+ * The one writer lock for every image build and update on this machine for this user:
+ * `<XDG_CACHE_HOME or ~/.cache>/aos/image-build.lock`. It deliberately ignores AOS_ROOT, TMPDIR,
+ * the checkout/install location, and the Docker connection form, so separate checkouts, a
+ * read-only (e.g. global npm) installation, and different roots all serialize on the shared
+ * `aos-dev:local` tag. Two different OS users sharing one daemon are not serialized by it.
+ */
+export function imageBuildLockPath(): string {
+  const xdg = process.env.XDG_CACHE_HOME?.trim();
+  const cacheHome = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache");
+  return join(cacheHome, "aos", "image-build.lock");
 }
 
 /**
@@ -162,21 +168,38 @@ let imageBuildLockRelease: (() => void) | undefined;
 let imageBuildLockDepth = 0;
 
 /**
- * Acquires the writer lock at `lockPath` (next to the pins file via `agentPinsLockPath`, so every
- * process using the same installation serializes whatever its AOS_ROOT, TMPDIR, or Docker
- * connection), reentrant within this process. An unwritable lock location is a clear AosError.
+ * Acquires the one per-user image-build lock (`imageBuildLockPath()`), reentrant within this
+ * process, creating its `aos` cache directory mode 0700 (refusing a symlinked or non-directory
+ * stand-in). An unwritable lock location is a clear AosError.
  */
-export function acquireImageBuildLock(lockPath: string, timeoutMs: number = 30 * 60_000): void {
+export function acquireImageBuildLock(timeoutMs: number = 30 * 60_000): void {
   if (imageBuildLockDepth > 0) {
     imageBuildLockDepth++;
     return;
   }
+  const lockPath = imageBuildLockPath();
+  const dir = dirname(lockPath);
   try {
-    mkdirSync(dirname(lockPath), { recursive: true });
+    let stat;
+    try {
+      stat = lstatSync(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      stat = lstatSync(dir);
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new AosError(`${dir} is not a regular directory, so aos cannot take the image build lock there. Remove it and retry.`);
+    }
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Best effort: opening the lock file below still fails clearly if the directory is unusable.
+    }
     imageBuildLockRelease = acquireSyncFileLock(lockPath, timeoutMs);
   } catch (error) {
     if (error instanceof AosError) throw error;
-    throw new AosError(`Cannot create the image build lock at ${lockPath} (${(error as Error).message}). The directory next to the pins file must be writable; fix its permissions or lock file and retry.`);
+    throw new AosError(`Cannot create the image build lock at ${lockPath} (${(error as Error).message}).`);
   }
   imageBuildLockDepth = 1;
 }
