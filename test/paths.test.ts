@@ -95,7 +95,7 @@ describe("locateProject", () => {
   test("refuses a directory that is not in a git repository, asking for a repository with a commit", () => {
     const dir = join(base, "plain");
     mkdirSync(dir);
-    assert.throws(() => locateProject(dir), /git repository with at least one commit/);
+    assert.throws(() => locateProject(dir), /make one with a first commit/);
   });
 
   test("gives folders with the same basename different container names", () => {

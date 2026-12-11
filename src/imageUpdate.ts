@@ -135,8 +135,21 @@ function escapeRegExp(value: string): string {
 export async function confirmPrompt(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
-    const answer = await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve));
-    return answer.trim().toLowerCase() === "y" || answer.trim().toLowerCase() === "yes";
+    // Closing the input (EOF/Ctrl-D) settles as "no" instead of leaving the promise unsettled.
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (value: boolean): void => {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      };
+      rl.on("close", () => done(false));
+      rl.question(`${question} [y/N] `, (answer) => {
+        const normalized = answer.trim().toLowerCase();
+        done(normalized === "y" || normalized === "yes");
+      });
+    });
   } finally {
     rl.close();
   }

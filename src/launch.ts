@@ -25,9 +25,11 @@ import { prepareGithubAccess } from "./github.ts";
 import { sandboxTuning } from "./hardening.ts";
 import { hookRunnerProblems } from "./hookrunners.ts";
 import { terminalEnv } from "./hostenv.ts";
+import { confirmPrompt } from "./imageUpdate.ts";
 import {
   type AosPaths,
   assertInitialised,
+  assertProjectOutsideHome,
   assertStateOutsideProjectMounts,
   gitCommonDir,
   locateProject,
@@ -35,6 +37,7 @@ import {
   sharedGitDirMount,
 } from "./paths.ts";
 import { projectKey } from "./registry.ts";
+import { ensureCommittedRepo } from "./repoBootstrap.ts";
 import { ensureAgentStateDirs, readSecretsEnv, selectAgentEnv } from "./secrets.ts";
 import {
   describeImport,
@@ -57,6 +60,30 @@ const HEARTBEAT_MODULE =
     .map((url) => fileURLToPath(url))
     .find((path) => existsSync(path)) ?? fileURLToPath(new URL("./heartbeat.js", import.meta.url));
 
+export const GIT_INIT_FLAG = "--git-init";
+/** aos's own launch flags, removed before the rest go to the agent CLI. */
+export function splitLaunchFlags(rawArgs: readonly string[]): { here: boolean; gitInit: boolean; agentArgs: string[] } {
+  // Only tokens before the `--` separator are aos's own flags; anything after it is agent data,
+  // even when it spells `--here` or `--git-init`.
+  let here = false;
+  let gitInit = false;
+  let afterSeparator = false;
+  const agentArgs: string[] = [];
+  for (const arg of rawArgs) {
+    if (!afterSeparator && arg === "--") {
+      afterSeparator = true;
+      agentArgs.push(arg);
+    } else if (!afterSeparator && arg === "--here") {
+      here = true;
+    } else if (!afterSeparator && arg === GIT_INIT_FLAG) {
+      gitInit = true;
+    } else {
+      agentArgs.push(arg);
+    }
+  }
+  return { here, gitInit, agentArgs };
+}
+
 /** Splits streamed text into complete lines, carrying a trailing partial line to the next chunk. */
 export function splitLines(buffer: string, chunk: string): { lines: string[]; rest: string } {
   const parts = (buffer + chunk).split("\n");
@@ -74,10 +101,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   const { paths } = options;
   // Validated before anything else: a tuning typo must fail before a worktree lease is taken.
   const tuning = sandboxTuning(options.hostEnv);
-  const here = rawArgs.includes("--here");
-  const agentArgs = rawArgs.filter((arg) => arg !== "--here");
-  const project = locateProject(options.cwd);
-  assertCommittedGitRepo(project);
+  const { here, gitInit, agentArgs } = splitLaunchFlags(rawArgs);
   assertInitialised(paths);
   const ids = hostIds();
   const image = assertImageMatchesHost(ids);
@@ -88,6 +112,18 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   const developerTools = join(paths.developerTools, toolchain);
   mkdirSync(developerTools, { recursive: true });
   mkdirSync(join(developerTools, "bin"), { recursive: true });
+  await ensureCommittedRepo({
+    cwd: options.cwd,
+    agentName: spec.name,
+    gitInit,
+    interactive: process.stdin.isTTY === true && process.stderr.isTTY === true,
+    paths,
+    confirm: confirmPrompt,
+    log: (line) => console.error(line),
+  });
+  const project = locateProject(options.cwd);
+  assertCommittedGitRepo(project);
+  assertProjectOutsideHome(project.root);
 
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
   for (const defaults of spec.autonomyDefaults) applyDefaults(agentDir, defaults);

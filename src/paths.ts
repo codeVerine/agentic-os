@@ -73,6 +73,23 @@ export function assertInitialised(paths: AosPaths): void {
   if (!existsSync(paths.secrets)) throw new AosError(`${paths.secrets} does not exist. Run "aos init" first.`);
 }
 
+/** Canonical spelling through existing ancestors, so symlinked spellings of one directory compare equal. */
+export function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  const missing: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /**
  * Refuses private state paths inside a project mount (the checkout, a linked worktree's shared
  * Git directory) that a session mounts read-write: a nested state root (AOS_ROOT under the
@@ -81,24 +98,9 @@ export function assertInitialised(paths: AosPaths): void {
  * through its existing ancestors, so symlinked spellings of the same directory are still caught.
  */
 export function assertStateOutsideProjectMounts(statePaths: readonly string[], mountRoots: readonly string[]): void {
-  const canonical = (path: string): string => {
-    const absolute = resolve(path);
-    const missing: string[] = [];
-    let current = absolute;
-    for (;;) {
-      try {
-        return join(realpathSync(current), ...missing.reverse());
-      } catch {
-        const parent = dirname(current);
-        if (parent === current) return absolute;
-        missing.push(basename(current));
-        current = parent;
-      }
-    }
-  };
-  const roots = mountRoots.map(canonical);
+  const roots = mountRoots.map(canonicalPath);
   for (const statePath of statePaths) {
-    const resolved = canonical(statePath);
+    const resolved = canonicalPath(statePath);
     for (const root of roots) {
       if (resolved === root || resolved.startsWith(root + sep)) {
         throw new AosError(
@@ -196,11 +198,30 @@ export function gitCommonDir(root: string): string {
   return realpathOrThrow(common, `Git directory ${common} does not exist.`);
 }
 
+/**
+ * Refuses a resolved project root that is the home folder or an ancestor of it. A committed home
+ * repository would otherwise be leased for a worktree (which writes a branch into it) and its tracked
+ * home files exposed to the agent; the state-mount check cannot see that once a worktree is leased.
+ */
+export function assertProjectOutsideHome(root: string, home: string = homedir()): void {
+  let realHome = home;
+  try {
+    realHome = realpathSync(home);
+  } catch {
+    // Fall back to the plain path.
+  }
+  if (root === "/" || root === realHome || realHome.startsWith(root + sep)) {
+    throw new AosError(
+      `The project ${root} is your home folder or a folder above it, so aos will not launch there: an agent would get access to your home directory. Make a project folder inside your home folder, go into it, and run the command again.`,
+    );
+  }
+}
+
 function gitRoot(dir: string): string {
   const top = gitOrEmpty(dir, "rev-parse", "--show-toplevel");
   if (top === "") {
     throw new AosError(
-      `${dir} is not inside a git repository. aos needs a git repository with at least one commit: run "git init" and make a first commit in your project, then run the command again.`,
+      `${dir} is not inside a git repository. Run "aos <agent>" here to make one with a first commit, or run "git init" and make a first commit yourself, then run the command again.`,
     );
   }
   return realpathOrThrow(top, `Git repository root ${top} does not exist.`);
