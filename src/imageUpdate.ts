@@ -4,8 +4,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { AgentPin, AgentSpec } from "./agents.ts";
-import { acquireImageBuildLock, AGENT_PINS_FILE, DOCKER_CONTEXT_DIR, releaseImageBuildLock } from "./docker.ts";
-import { imageBuildLockPath } from "./paths.ts";
+import { acquireImageBuildLock, agentPinsLockPath, AGENT_PINS_FILE, DOCKER_CONTEXT_DIR, releaseImageBuildLock } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { hostToolEnv } from "./hostenv.ts";
 
@@ -101,7 +100,7 @@ export function serializePins(pins: ReadonlyMap<string, AgentPin>): string {
 }
 
 /** Writes the pins sorted by name, atomically, under the image-build lock. */
-export function writeAgentPins(pins: ReadonlyMap<string, AgentPin>, dockerDir: string = DOCKER_CONTEXT_DIR, lockPath: string = imageBuildLockPath()): void {
+export function writeAgentPins(pins: ReadonlyMap<string, AgentPin>, dockerDir: string = DOCKER_CONTEXT_DIR, lockPath: string = agentPinsLockPath(dockerDir)): void {
   acquireImageBuildLock(lockPath);
   try {
     writePinsAtomic(join(dockerDir, AGENT_PINS_FILE), serializePins(pins));

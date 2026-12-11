@@ -2,10 +2,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, isAgentName, type AgentPin, type AgentSpec } from "./agents.ts";
-import { acquireImageBuildLock, AGENTS_LABEL, AGENT_PINS_FILE, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, dockerSync, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, imageProblem, IMAGE, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
+import { acquireImageBuildLock, agentPinsLockPath, AGENTS_LABEL, AGENT_PINS_FILE, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, dockerSync, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, imageProblem, IMAGE, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
 import { generateDockerfile, TEMPLATE_FILE } from "./dockerfile.ts";
 import { AosError } from "./errors.ts";
-import { imageBuildLockPath } from "./paths.ts";
 import { readAgentPins, serializePins, validatePin, VERSION, writePinsAtomic } from "./imageUpdate.ts";
 
 const IMAGE_USAGE = "Usage: aos image build [--agents=<list>] [docker build args] | aos image update [--check] [--yes]";
@@ -170,8 +169,6 @@ export interface BuildAgentImageOptions {
   /** New pins to publish with the built image (an image update). Validated and merged into the snapshot. */
   readonly pinUpdates?: ReadonlyMap<string, AgentPin>;
   readonly dockerDir?: string;
-  /** Writer-lock file path. Defaults to the fixed lock under the AOS root's run state. */
-  readonly lockPath?: string;
 }
 
 /**
@@ -193,7 +190,7 @@ export async function buildAgentImage(
 ): Promise<number> {
   const dockerDir = options.dockerDir ?? DOCKER_CONTEXT_DIR;
   const lockFile = join(dockerDir, AGENT_PINS_FILE);
-  acquireImageBuildLock(options.lockPath ?? imageBuildLockPath());
+  acquireImageBuildLock(agentPinsLockPath(dockerDir));
   try {
     const previousText = readFileSync(lockFile, "utf8");
     const snapshot = new Map(readAgentPins(dockerDir));
@@ -248,7 +245,7 @@ export async function buildAgentImage(
     if (!retagImage(candidate.id)) {
       throw new AosError(
         publishing
-          ? `Docker built ${candidateTag} but could not tag it as ${IMAGE} after publishing the new pins; run "aos image update" or "aos image build" again to publish a matching image.`
+          ? `Docker built ${candidateTag} but could not tag it as ${IMAGE} after publishing the new pins; run "aos image build" again to publish a matching image.`
           : `Docker built ${candidateTag} but could not tag it as ${IMAGE}; run "aos image build" again.`,
       );
     }

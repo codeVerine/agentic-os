@@ -928,7 +928,6 @@ describe("image transactions", () => {
     process.env.FAKE_DOCKER_IMAGE_USER = `${hostIds().uid}:${hostIds().gid}`;
     return dir;
   };
-  const lockFor = (name: string): string => join(base, `${name}-lock`, "image-build.lock");
   const waitFor = async (path: string): Promise<void> => {
     for (let i = 0; i < 200 && !existsSync(path); i++) await new Promise((r) => setTimeout(r, 25));
     assert.ok(existsSync(path), `timed out waiting for ${path}`);
@@ -938,13 +937,12 @@ describe("image transactions", () => {
     const state = fakeState("txn-state");
     const dockerDir = copyDockerDir("txn-docker");
     const oldVersion = readAgentPins(dockerDir).get("claude")!.version;
-    const lockPath = lockFor("txn");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
     const seedId = imageInspection()!.id;
     assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes(`@anthropic-ai/claude-code@${oldVersion}`));
 
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), 0);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 0);
 
     const built = readFileSync(join(state, "last-dockerfile"), "utf8");
     assert.ok(built.includes("@anthropic-ai/claude-code@9.9.9"), "candidate built from the new pins");
@@ -958,12 +956,11 @@ describe("image transactions", () => {
   test("a failed build publishes neither the new pins nor a new image", async () => {
     const state = fakeState("txn-fail-state");
     const dockerDir = copyDockerDir("txn-fail-docker");
-    const lockPath = lockFor("txn-fail");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
     const seedId = imageInspection()!.id;
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
     process.env.FAKE_DOCKER_BUILD_FAIL = "1";
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), 1);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 1);
     delete process.env.FAKE_DOCKER_BUILD_FAIL;
     assert.notEqual(readAgentPins(dockerDir).get("claude")!.version, "9.9.9");
     assert.equal(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
@@ -973,13 +970,12 @@ describe("image transactions", () => {
   test("a lock file edited during the build is kept and nothing is published", async () => {
     const state = fakeState("txn-edit-state");
     const dockerDir = copyDockerDir("txn-edit-docker");
-    const lockPath = lockFor("txn-edit");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
     const seedId = imageInspection()!.id;
     rmSync(join(state, "build-started"), { force: true });
     process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
-    const pending = buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates });
+    const pending = buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates });
     await waitFor(join(state, "build-started"));
     const edited = JSON.stringify({ claude: { version: "8.8.8" } }, null, 2) + "\n";
     writeFileSync(join(dockerDir, AGENT_PINS_FILE), edited);
@@ -994,7 +990,7 @@ describe("image transactions", () => {
     const dockerDir = copyDockerDir("txn-refuse-docker");
     const before = readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8");
     await assert.rejects(
-      buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath: lockFor("txn-refuse"), pinUpdates: new Map([["claude", { version: "1.0.0 && x" }]]) }),
+      buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: new Map([["claude", { version: "1.0.0 && x" }]]) }),
       /Refusing to pin claude/,
     );
     assert.equal(readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"), before);
@@ -1010,17 +1006,17 @@ describe("image transactions", () => {
     const script = [
       `import { buildAgentImage } from ${JSON.stringify(imageUrl)};`,
       `import { hostIds } from ${JSON.stringify(dockerUrl)};`,
-      `await buildAgentImage(hostIds(), "default,agy", [], { dockerDir: process.env.AOS_TEST_DOCKER_DIR, lockPath: process.env.AOS_TEST_LOCK_PATH });`,
+      `await buildAgentImage(hostIds(), "default,agy", [], { dockerDir: process.env.AOS_TEST_DOCKER_DIR });`,
     ].join("\n");
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      env: { ...process.env, AOS_TEST_DOCKER_DIR: dockerDir, AOS_TEST_LOCK_PATH: lockFor("txn-queue") },
+      env: { ...process.env, AOS_TEST_DOCKER_DIR: dockerDir, AOS_ROOT: join(base, "txn-queue-root"), TMPDIR: join(base, "txn-queue-tmp") },
       stdio: "ignore",
     });
     const childExit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
     await waitFor(join(state, "build-started"));
     // Blocks on the image lock until the child publishes its agy image, then resolves its own
     // agent list from that image (taken inside the lock), so agy is retained.
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath: lockFor("txn-queue") }), 0);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 0);
     delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
     assert.equal(await childExit, 0);
     assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes("FROM base AS agent-agy"));
@@ -1030,22 +1026,21 @@ describe("image transactions", () => {
   test("a crash between publishing pins and retagging is detected at launch with the rerun hint", async () => {
     const state = fakeState("txn-crash-state");
     const dockerDir = copyDockerDir("txn-crash-docker");
-    const lockPath = join(base, "txn-crash-lock", "image-build.lock");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
     const seedId = imageInspection()!.id;
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
     // Simulate dying after the pin write but before the retag completes.
     process.env.FAKE_DOCKER_TAG_FAIL = "1";
-    await assert.rejects(buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), /could not tag it as aos-dev:local/);
+    await assert.rejects(buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), /could not tag it as aos-dev:local/);
     delete process.env.FAKE_DOCKER_TAG_FAIL;
     assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9", "pins were published");
     assert.equal(imageInspection()!.id, seedId, "image tag still the old image");
     assert.throws(
       () => assertImageReady(hostIds(), agentSpec("claude"), dockerDir),
-      /different version of aos's docker\/ directory\. Run "aos image update" or "aos image build" again/,
+      /different version of aos's docker\/ directory\. Run "aos image build" again/,
     );
     // Safe to rerun: the same update now publishes a matching pair that launch accepts.
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), 0);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 0);
     assert.notEqual(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
     assert.ok(state);
   });
