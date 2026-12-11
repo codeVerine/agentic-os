@@ -72,6 +72,15 @@ export interface LaunchOptions {
 }
 
 export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions): Promise<number> {
+  // The --here warning is printed before the spinner starts: it is a security warning and
+  // must never depend on spinner delivery (or be dropped by a spinner shutdown path).
+  if (rawArgs.includes("--here")) {
+    console.error(
+      `aos: --here runs ${spec.name} in your own checkout with read-write access to your real .git: ` +
+        `an agent's config, hooks, refs or remote changes run on the Mac on your next git command. ` +
+        `Use "aos ${spec.name}" (worktree mode) for anything you would not run on the Mac directly.`,
+    );
+  }
   const progress = startLaunchProgress({ env: options.hostEnv });
   try {
     return await runLaunch(spec, rawArgs, options, progress);
@@ -109,13 +118,6 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
   const target = here
     ? { hostRoot: project.root, sandboxName: project.sandboxName, branch: undefined, subdir: project.subdir }
     : await resolveWorktreeTarget(spec.name, agentArgs, project, paths, agentDir);
-  if (here) {
-    console.error(
-      `aos: --here runs ${spec.name} in your own checkout with read-write access to your real .git: ` +
-        `an agent's config, hooks, refs or remote changes run on the Mac on your next git command. ` +
-        `Use "aos ${spec.name}" (worktree mode) for anything you would not run on the Mac directly.`,
-    );
-  }
 
   const key = projectKey(project.root);
   const launchId = newLaunchId();
