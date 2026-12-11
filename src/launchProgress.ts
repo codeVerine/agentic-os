@@ -94,6 +94,11 @@ export interface LaunchProgress {
   /** Moves the status line to `phase`. Never throws. A no-op once stopped. */
   phase(phase: LaunchPhase): void;
   /**
+   * Prints a diagnostic to stderr and resolves only after the child confirms printing it
+   * (or it was written direct after a bounded wait). For warnings that must not be lost.
+   */
+  say(text: string): Promise<void>;
+  /**
    * Lets the child clear its line and confirm it will write nothing more, restores direct
    * terminal output, then prints anything buffered during the drain. Idempotent (later calls
    * return the first call's promise). Never rejects, and never waits without a bound.
@@ -117,6 +122,10 @@ const SPINNER_MODULE =
 
 const NOOP_PROGRESS: LaunchProgress = {
   phase() {},
+  say: (text) => {
+    process.stderr.write(text.endsWith("\n") ? text : text + "\n");
+    return Promise.resolve();
+  },
   stop: () => Promise.resolve(),
 };
 
@@ -202,8 +211,8 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     const pending = new Map<number, PendingNote>();
     let noteSeq = 0;
 
-    // Drop pending notes without writing: used on the stop timeout path, where the child is
-    // presumed blocked on the terminal and any write of ours could block the same way.
+    // Drop pending notes without writing: only for the exit guard while draining, where a
+    // terminal write could block the cleanup listeners registered after it.
     const dropPending = (): void => {
       for (const note of pending.values()) {
         if (note.done) process.nextTick(note.done);
@@ -211,26 +220,30 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
       pending.clear();
     };
 
-    const flushPending = (): void => {
-      for (const note of [...pending.values()]) {
-        pending.delete(note.seq);
-        try {
-          Reflect.apply(originalFor(note.stream), process[note.stream], [note.text]);
-        } catch {
-          // Best effort: the terminal may be gone; the launch must not fail or hang here.
-        }
-        if (note.done) process.nextTick(note.done);
+    // Write one pending note direct and settle its writer. Diagnostics are never dropped
+    // on failure paths: unconfirmed text is always flushed through here.
+    const flushNote = (seq: number): void => {
+      const note = pending.get(seq);
+      if (!note) return;
+      pending.delete(seq);
+      try {
+        Reflect.apply(originalFor(note.stream), process[note.stream], [note.text]);
+      } catch {
+        // Best effort: the terminal may be gone; the launch must not fail or hang here.
       }
+      if (note.done) process.nextTick(note.done);
     };
 
-    // Unexpected child death: restore direct output and print anything the child never
-    // confirmed (the frame it may have left is cosmetic; no parent clear is attempted, so
-    // nothing here can block on the terminal beyond the diagnostics themselves). During
-    // stop() the stop path owns the flush instead.
+    const flushPending = (): void => {
+      for (const note of [...pending.values()]) flushNote(note.seq);
+    };
+
+    // Unexpected child death: restore direct output now; pending notes stay queued for
+    // stop(), which clears any stale frame before flushing them in order. During stop()
+    // the stop path owns the flush instead.
     function onChildGone(): void {
       if (draining && !ackReceived) return;
       if (!ackReceived) restore();
-      flushPending();
     }
 
     if (ackStream) {
@@ -315,17 +328,7 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
         pending.set(seq, { seq, stream, text, done });
         // A pipe write is not delivery: the child confirms each note on fd 3 after printing.
         // Until then the note stays pending and is printed direct if the child fails.
-        const delivered = send({ type: "note", stream, text, seq }, () => {
-          const note = pending.get(seq);
-          if (!note) return;
-          pending.delete(seq);
-          try {
-            Reflect.apply(originalFor(stream), process[stream], [text]);
-          } catch {
-            // Best effort.
-          }
-          if (note.done) process.nextTick(note.done);
-        });
+        const delivered = send({ type: "note", stream, text, seq }, () => flushNote(seq));
         if (!delivered) {
           pending.delete(seq);
           return direct();
@@ -372,6 +375,23 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
       phase(phase: LaunchPhase): void {
         if (!draining) send({ type: "phase", phase });
       },
+      say: (text) =>
+        new Promise<void>((resolve) => {
+          const line = text.endsWith("\n") ? text : text + "\n";
+          if (!alive || draining || ackReceived) {
+            try {
+              Reflect.apply(originalStderrWrite, process.stderr, [line]);
+            } catch {
+              // Best effort.
+            }
+            resolve();
+            return;
+          }
+          const seq = ++noteSeq;
+          pending.set(seq, { seq, stream: "stderr", text: line, done: resolve });
+          setTimeout(() => flushNote(seq), STOP_TIMEOUT_MS);
+          if (!send({ type: "note", stream: "stderr", text: line, seq }, () => flushNote(seq))) flushNote(seq);
+        }),
       stop: () =>
         (stopping ??= (async () => {
           // Buffer new diagnostics instead of restoring first: output printed in the gap
@@ -398,17 +418,21 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
               }
             }
           } else if (outcome === "exited") {
-            // Child died without confirming its clear. Restore and flush pending
-            // diagnostics; any frame it left is cosmetic and no parent clear is attempted.
+            // Child died without confirming its clear: clear any stale frame once, then
+            // flush pending diagnostics beneath it, in order. This path runs only after
+            // resource cleanup (launch.ts finally) or before attach, never in an exit hook.
             restore();
+            try {
+              Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
+            } catch {
+              // Best effort.
+            }
             flushPending();
           } else {
-            // Timeout: the child may be blocked writing to a paused terminal. Kill it,
-            // wait (bounded) for confirmed exit as proof it cannot write again, and make
-            // no terminal write of our own: replaying pending diagnostics here could
-            // block on the same paused terminal and stall the cleanup that follows.
-            // Those buffered diagnostics are dropped on this path only; the launch
-            // cleanup in launch.ts's finally block runs before stop() is awaited there.
+            // Timeout: kill the child and wait (bounded) for confirmed exit as proof it
+            // cannot write again. Then clear any stale frame and flush every pending
+            // diagnostic direct: setup diagnostics are never dropped. This branch is
+            // reached only before attach or after launch cleanup has already run.
             try {
               child.kill("SIGKILL");
             } catch {
@@ -416,7 +440,12 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
             }
             await exitedWithin(1_000);
             restore();
-            dropPending();
+            try {
+              Reflect.apply(originalStderrWrite, process.stderr, [CLEAR_LINE]);
+            } catch {
+              // Best effort.
+            }
+            flushPending();
           }
           process.off("exit", guardOnExit);
         })()),

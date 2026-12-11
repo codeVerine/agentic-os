@@ -72,15 +72,6 @@ export interface LaunchOptions {
 }
 
 export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], options: LaunchOptions): Promise<number> {
-  // The --here warning is printed before the spinner starts: it is a security warning and
-  // must never depend on spinner delivery (or be dropped by a spinner shutdown path).
-  if (rawArgs.includes("--here")) {
-    console.error(
-      `aos: --here runs ${spec.name} in your own checkout with read-write access to your real .git: ` +
-        `an agent's config, hooks, refs or remote changes run on the Mac on your next git command. ` +
-        `Use "aos ${spec.name}" (worktree mode) for anything you would not run on the Mac directly.`,
-    );
-  }
   const progress = startLaunchProgress({ env: options.hostEnv });
   try {
     return await runLaunch(spec, rawArgs, options, progress);
@@ -118,6 +109,15 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
   const target = here
     ? { hostRoot: project.root, sandboxName: project.sandboxName, branch: undefined, subdir: project.subdir }
     : await resolveWorktreeTarget(spec.name, agentArgs, project, paths, agentDir);
+  if (here) {
+    // Confirmed delivery: say() resolves only once the warning is on the terminal (or
+    // written direct after a bounded wait), so it cannot be lost with the spinner.
+    await progress.say(
+      `aos: --here runs ${spec.name} in your own checkout with read-write access to your real .git: ` +
+        `an agent's config, hooks, refs or remote changes run on the Mac on your next git command. ` +
+        `Use "aos ${spec.name}" (worktree mode) for anything you would not run on the Mac directly.`,
+    );
+  }
 
   const key = projectKey(project.root);
   const launchId = newLaunchId();
@@ -364,8 +364,9 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     }
     // The exec wrapper normally unlinked session.env before the agent started; this covers an exec that
     // never started, and runs before the git sync so no path keeps plaintext keys on disk. Each step is
-    // guarded so one failure cannot skip the rest. Heartbeat shutdown and env removal run before
-    // progress.stop(): they must not wait on the terminal, however the spinner shutdown goes.
+    // guarded so one failure cannot skip the rest. Heartbeat shutdown, env removal, and
+    // container removal (release() below) all run before the spinner is stopped: cleanup
+    // and lease rollback must never wait on spinner shutdown or terminal output.
     if (envFile) {
       try {
         rmSync(envFile, { force: true });
@@ -373,7 +374,6 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
         console.error(`aos: could not remove the session env file: ${(error as Error).message}`);
       }
     }
-    await progress.stop();
     try {
       await sync?.finish();
     } catch (error) {
@@ -389,6 +389,10 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     } catch {
       // Cleanup steps are already individually guarded.
     }
+    // Fire-and-forget: container removal above has run, and lease rollback below must not
+    // wait on spinner shutdown. The launchAgent wrapper awaits this same stop() promise
+    // after rollback, so diagnostics still flush before the caller sees the result.
+    void progress.stop();
   }
   if (failure !== undefined) {
     // Roll back only on established pre-start failure: setup threw before attach was called, or

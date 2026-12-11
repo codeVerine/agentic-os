@@ -130,10 +130,11 @@ describe("launch progress pure parts", () => {
     const body = launch.slice(launch.indexOf("async function runLaunch"));
     assert.ok(body.indexOf("await progress.stop()") < body.indexOf("writeEnvFile("));
     const finallyBlock = body.slice(body.indexOf("} finally {"));
-    assert.ok(finallyBlock.indexOf("heartbeatChild?.kill()") < finallyBlock.indexOf("await progress.stop()"));
-    assert.ok(finallyBlock.indexOf("rmSync(envFile") < finallyBlock.indexOf("await progress.stop()"));
-    const wrapper = launch.slice(0, launch.indexOf("async function runLaunch"));
-    assert.ok(wrapper.indexOf("--here runs") < wrapper.indexOf("const progress = startLaunchProgress"), "--here warning must print before the spinner starts");
+    assert.ok(finallyBlock.indexOf("heartbeatChild?.kill()") < finallyBlock.indexOf("release?.()"));
+    assert.ok(finallyBlock.indexOf("rmSync(envFile") < finallyBlock.indexOf("release?.()"));
+    assert.ok(finallyBlock.indexOf("release?.()") < finallyBlock.indexOf("void progress.stop()"));
+    assert.ok(!finallyBlock.includes("await progress.stop()"), "cleanup path must not await spinner stop");
+    assert.ok(body.indexOf("progress.say(") > body.indexOf("resolveWorktreeTarget"), "--here warning keeps its original emission point via say()");
   });
 
   test("parseProgressMessage accepts valid messages and rejects invalid ones", () => {
@@ -177,6 +178,22 @@ describe("launch progress pure parts", () => {
     assert.equal(process.stderr.write, before);
     await progress.stop();
     assert.equal(process.stderr.write, before);
+  });
+
+  test("disabled say() writes direct to stderr", async () => {
+    const progress = startLaunchProgress({ enabled: false });
+    const original = process.stderr.write;
+    let captured = "";
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      captured += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      await progress.say("aos: here warning");
+    } finally {
+      process.stderr.write = original;
+    }
+    assert.equal(captured, "aos: here warning\n");
   });
 });
 
@@ -324,9 +341,9 @@ describe("launch progress controller", () => {
   });
 
   // Regression: a child that never stops on EOF (e.g. blocked writing to a paused terminal)
-  // must not hang stop(), must not get a terminal write from the parent, and its pending
-  // diagnostics must still print. The launch stops the spinner before the env file exists,
-  // so this bounded wait cannot extend the credentials file lifetime.
+  // must not hang stop(), and its pending diagnostics must still print direct (never dropped).
+  // The launch stops the spinner before the env file exists, so this bounded wait cannot
+  // extend the credentials file lifetime.
   test("stop is bounded when the child ignores EOF and never confirms", () => {
     const fake = writeFake("never-stops.mjs", "setInterval(() => {}, 1000);\n");
     const started = Date.now();
@@ -342,11 +359,10 @@ describe("launch progress controller", () => {
     );
     assert.ok(Date.now() - started < 10_000, `stop took ${Date.now() - started}ms`);
     assert.equal(result.status, 0, result.stderr);
-    // On this path pending diagnostics are dropped rather than written to a terminal the
-    // child may be blocked on; cleanup and handoff stay bounded.
-    assert.equal(occurrences(result.stderr, "aos: pending warning"), 0, result.stderr);
+    // Timeout path: diagnostics are never dropped; they flush direct after the clear.
+    assert.equal(occurrences(result.stderr, "aos: pending warning"), 1, result.stderr);
+    assert.ok(result.stderr.lastIndexOf(CLEAR_LINE) < result.stderr.indexOf("aos: pending warning"), JSON.stringify(result.stderr.slice(-80)));
     assert.ok(result.stderr.endsWith("after-stop\n"), JSON.stringify(result.stderr.slice(-60)));
-    assert.ok(!result.stderr.includes(CLEAR_LINE), "parent must not clear the terminal on the timeout path");
   });
 
   // Regression: a warning sent to a child that dies before confirming must be printed
@@ -387,6 +403,7 @@ describe("launch progress controller", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /starting the container/);
     assert.equal(occurrences(result.stderr, "aos: after crash"), 1, result.stderr);
+    assert.ok(result.stderr.endsWith(CLEAR_LINE), JSON.stringify(result.stderr.slice(-60)));
   });
 
   // Regression: a diagnostic logged while stop() is draining must print after the child's
@@ -615,8 +632,8 @@ describe("launch progress controller", () => {
     assert.equal(occurrences(result.stderr, "aos: critical queued warning"), 1, result.stderr);
   });
 
-  // Renderer stalls after drawing and never confirms: stop stays bounded and the pending
-  // heartbeat warning is dropped rather than joined onto the frame row.
+  // Renderer stalls after drawing and never confirms: stop stays bounded, clears the stale
+  // frame, and flushes the pending heartbeat warning on its own row (never dropped).
   test("a renderer stalled after drawing times out without joined fallback output", () => {
     const fake = writeFake(
       "stalls-after-frame.mjs",
@@ -638,6 +655,28 @@ describe("launch progress controller", () => {
     assert.ok(Date.now() - started < 10_000, `stop took ${Date.now() - started}ms`);
     assert.equal(result.status, 0, result.stderr);
     assert.ok(!result.stderr.includes("(0s)aos: heartbeat warning"), result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: heartbeat warning"), 1, result.stderr);
+    assert.ok(tailAfterClear(result.stderr).startsWith("aos: heartbeat warning\nafter-stop\n"), JSON.stringify(tailAfterClear(result.stderr)));
     assert.ok(result.stderr.endsWith("after-stop\n"), JSON.stringify(result.stderr.slice(-60)));
+  });
+
+  // say() resolves only after the child confirms the warning was printed.
+  test("say() prints through the spinner and spinner resumes after it", () => {
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true });`,
+        `p.phase("container");`,
+        `await new Promise((resolve) => setTimeout(resolve, 400));`,
+        `await p.say("aos: here warning");`,
+        `await new Promise((resolve) => setTimeout(resolve, 300));`,
+        `await p.stop();`,
+        `console.error("done");`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: here warning\n"), 1, result.stderr);
+    assert.ok(result.stderr.lastIndexOf(CLEAR_LINE) > result.stderr.indexOf("aos: here warning"), "spinner resumes after the warning");
+    assert.ok(result.stderr.endsWith(CLEAR_LINE + "done\n"), JSON.stringify(result.stderr.slice(-60)));
   });
 });
