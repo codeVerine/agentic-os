@@ -77,9 +77,7 @@ function isoGitOk(dir: string, settings: UserGitSettings, args: readonly string[
   return result.stdout.trim();
 }
 
-function pickFormat(value: string, allowed: readonly string[]): string | undefined {
-  return allowed.includes(value) ? value : undefined;
-}
+function pickFormat(value: string, allowed: readonly string[]): string | undefined { return allowed.includes(value) ? value : undefined; }
 
 function readUserGitSettings(dir: string): UserGitSettings {
   const read = (...args: string[]) => {
@@ -221,19 +219,27 @@ export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCo
       if (st.isFile()) includeBytes += st.size;
     }
     const filtered = include.filter((path) => attrsByPath.get(path)?.has("filter"));
-    if (filtered.length > 0) {
-      throw new AosError(`Some files in ${dir} use a git filter (for example Git LFS): ${filtered.slice(0, 5).join(", ")}. aos makes the first commit without your git config, so it cannot apply the filter. Make the first commit yourself, then run the command again.`);
-    }
+    if (filtered.length > 0) throw new AosError(`Some files in ${dir} use a git filter (for example Git LFS): ${filtered.slice(0, 5).join(", ")}. aos makes the first commit without your git config, so it cannot apply the filter. Make the first commit yourself, then run the command again.`);
     // Stage encoded files into the probe and check the exact blobs git would store (size and key scan).
     const encoded = include.filter((path) => attrsByPath.get(path)?.has("working-tree-encoding"));
     if (encoded.length > 0) {
       isoGitOk(dir, settings, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], { gitDir: probe, input: encoded.join("\0") });
+      // Resolve object IDs from the index; paths are never parsed as revisions (`:0:x` would mean stage 0 of x).
+      const stagedIds = new Map<string, string>();
+      const stageList = isoGit(dir, settings, ["ls-files", "--stage", "-z"], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
+      if (stageList.error !== undefined || stageList.status !== 0) throw new AosError(`git ls-files failed in ${dir}: ${(stageList.stderr || stageList.error?.message || "").trim()}`);
+      for (const entry of (stageList.stdout ?? "").split("\0")) {
+        const tab = entry.indexOf("\t"); const oid = tab > 0 ? entry.slice(0, tab).split(" ")[1] : undefined;
+        if (oid) stagedIds.set(entry.slice(tab + 1), oid);
+      }
       for (const path of encoded) {
-        const sizeResult = isoGit(dir, settings, ["cat-file", "-s", `:${path}`], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
+        const oid = stagedIds.get(path);
+        if (oid === undefined) throw new AosError(`git cat-file failed in ${dir}: no staged blob for ${path}`);
+        const sizeResult = isoGit(dir, settings, ["cat-file", "-s", oid], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
         const blobSize = Number.parseInt((sizeResult.stdout ?? "").trim(), 10);
         if (sizeResult.error !== undefined || sizeResult.status !== 0 || Number.isNaN(blobSize)) throw new AosError(`git cat-file failed in ${dir}: ${(sizeResult.stderr || sizeResult.error?.message || "").trim()}`);
         if (blobSize > LARGE_FILE_BYTES) throw new AosError(`${path} in ${dir} becomes a ${(blobSize / 1024 / 1024).toFixed(1)} MiB blob after git applies its encoding conversion, over the 50 MiB limit aos commits. aos will not make the first commit here. Make the first commit yourself, then run the command again.`);
-        const content = isoGit(dir, settings, ["cat-file", "blob", `:${path}`], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
+        const content = isoGit(dir, settings, ["cat-file", "blob", oid], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
         if (content.error !== undefined || content.status !== 0) throw new AosError(`git cat-file failed in ${dir}: ${(content.stderr || content.error?.message || "").trim()}`);
         if (PRIVATE_KEY.test(content.stdout)) throw new AosError(`${path} in ${dir} contains a private key after git applies its encoding conversion, so aos will not make the first commit here. Make the first commit yourself, then run the command again.`);
         includeBytes += blobSize - (lstatSync(join(dir, path), { throwIfNoEntry: false })?.size ?? blobSize);
@@ -286,15 +292,8 @@ export function makeFirstCommit(plan: FirstCommitPlan): string {
   }
 }
 
-function reasonText(entry: LeftOut): string {
-  switch (entry.reason) {
-    case "secret-name": return "secret-looking name";
-    case "private-key": return "contains a private key";
-    case "large": return `large: ${(((entry.size ?? 0) / 1024 / 1024)).toFixed(1)} MiB`;
-    case "unreadable": return "could not be read";
-    case "nested-repo": return "separate git repository";
-  }
-}
+const REASON_TEXT: Record<string, string> = { "secret-name": "secret-looking name", "private-key": "contains a private key", unreadable: "could not be read", "nested-repo": "separate git repository" };
+function reasonText(entry: LeftOut): string { return entry.reason === "large" ? `large: ${(((entry.size ?? 0) / 1024 / 1024)).toFixed(1)} MiB` : (REASON_TEXT[entry.reason] ?? entry.reason); }
 
 /** Returns the summary lines (block S). */
 export function describePlan(plan: FirstCommitPlan): string[] {

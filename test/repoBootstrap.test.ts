@@ -470,6 +470,23 @@ describe("review-3 regressions", () => {
     assert.equal(gitOut(dir, "cat-file", "-p", "HEAD:u.txt"), "hello\n");
   });
 
+  test("M2e: a file named 0:data.txt is checked by object id, not stage syntax", () => {
+    const dir = folder("major2e");
+    writeFileSync(join(dir, ".gitattributes"), "*.txt working-tree-encoding=UTF-16LE\n");
+    writeFileSync(join(dir, "data.txt"), Buffer.from("benign\n", "utf16le"));
+    writeFileSync(join(dir, "0:data.txt"), Buffer.from("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", "utf16le"));
+    assert.throws(() => planFirstCommit(dir, settings), /contains a private key after git applies its encoding conversion/);
+    assert.equal(existsSync(join(dir, ".git")), false);
+    const benign = folder("major2e-benign");
+    writeFileSync(join(benign, ".gitattributes"), "*.txt working-tree-encoding=UTF-16LE\n");
+    writeFileSync(join(benign, "data.txt"), Buffer.from("benign\n", "utf16le"));
+    writeFileSync(join(benign, "0:data.txt"), Buffer.from("also benign\n", "utf16le"));
+    makeFirstCommit(planFirstCommit(benign, settings));
+    const tree = gitOut(benign, "ls-tree", "-r", "--name-only", "HEAD").split("\n");
+    assert.ok(tree.includes("data.txt"));
+    assert.ok(tree.includes("0:data.txt"));
+  });
+
   test("M3: .credentials.json and .htpasswd are both left out and absent from the first commit", () => {
     assert.equal(secretName(".credentials.json"), true);
     assert.equal(secretName(".htpasswd"), true);
