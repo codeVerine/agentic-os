@@ -151,9 +151,12 @@ export function imagePresent(id: string): boolean {
   return result.ok && result.stdout.trim() === id;
 }
 
-/** Lock file serializing every writer of the local image tag, per docker/ checkout, in the temp dir. */
+/**
+ * Lock file serializing every writer of the local image tag, keyed by the Docker daemon endpoint
+ * and tag (not by checkout: two checkouts on one daemon publish the same tag and must serialize).
+ */
 export function imageBuildLockPath(): string {
-  const key = createHash("sha256").update(DOCKER_CONTEXT_DIR).digest("hex").slice(0, 16);
+  const key = createHash("sha256").update(`${dockerEndpointId() ?? "default"}|${IMAGE}`).digest("hex").slice(0, 16);
   return join(tmpdir(), `aos-image-build-${key}.lock`);
 }
 
@@ -231,16 +234,18 @@ export function imageProblem(
 }
 
 /**
- * Runs docker build with the generated Dockerfile on stdin. Async, so signal handlers can run
- * (and abort the build) while it runs; `signal` aborting kills the docker child. Extra args are
- * re-checked here, so no caller can smuggle in an option that replaces aos's inputs or output.
+ * Runs docker build with the generated Dockerfile on stdin, tagging `tag`. Async, with SIGINT and
+ * SIGTERM forwarded to the docker child (and swallowed here), so a build interrupted by signal
+ * stops its child, resolves 128+signal, and lets the caller release its lock only after the child
+ * has stopped; a terminal Ctrl+C reaches both processes anyway. Extra args are re-checked here,
+ * so no caller can smuggle in an option that replaces aos's inputs or output.
  */
 export async function buildImage(
   ids: HostIds,
   dockerfile: string,
   labels: Readonly<Record<string, string>>,
   extraArgs: readonly string[],
-  signal?: AbortSignal,
+  tag: string = IMAGE,
 ): Promise<number> {
   assertAllowedDockerBuildArgs(extraArgs);
   const args = [
@@ -252,7 +257,7 @@ export async function buildImage(
     `AGENT_GID=${ids.gid}`,
     ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
     "-t",
-    IMAGE,
+    tag,
     "-f",
     "-",
     ...extraArgs,
@@ -260,14 +265,15 @@ export async function buildImage(
   ];
   return await new Promise<number>((resolve, reject) => {
     const child = spawn("docker", args, { stdio: ["pipe", "inherit", "inherit"] });
-    let aborted = signal?.aborted ?? false;
-    const onAbort = (): void => {
-      aborted = true;
-      child.kill("SIGTERM");
+    const forward = (signal: NodeJS.Signals): void => {
+      child.kill(signal);
     };
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-    const cleanup = (): void => signal?.removeEventListener("abort", onAbort);
+    process.on("SIGINT", forward);
+    process.on("SIGTERM", forward);
+    const cleanup = (): void => {
+      process.off("SIGINT", forward);
+      process.off("SIGTERM", forward);
+    };
     child.stdin.on("error", () => {
       // The "error" handler below reports a failed start; a broken pipe while writing is its echo.
     });
@@ -277,8 +283,7 @@ export async function buildImage(
     });
     child.on("close", (code, killedBy) => {
       cleanup();
-      if (aborted) resolve(1);
-      else if (code !== null) resolve(code);
+      if (code !== null) resolve(code);
       else resolve(128 + (killedBy ? (signalConstants.signals[killedBy] ?? 1) : 1));
     });
     child.stdin.end(dockerfile);

@@ -6,15 +6,13 @@ import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import { AGENT_SPECS, agentSpec } from "../src/agents.ts";
 import { AGENT_PINS_FILE } from "../src/docker.ts";
-import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import {
   ARTIFACT_URL,
   confirmPrompt,
   formatUpdatePlan,
   npmLookupEnv,
   readAgentPins,
-  updateAgentPins,
   SHA512,
   validatePin,
   VERSION,
@@ -33,6 +31,7 @@ function tempDocker(name: string, lock: string): string {
   return dir;
 }
 
+// Pin publishing/rollback/signals now live in the buildAgentImage transaction (test/containers.test.ts).
 describe("agent pins", () => {
   test("reads every agent pin from docker/agents.lock.json", () => {
     // Coverage and shape only: a pin-only update (aos image update --yes) must not break this test.
@@ -89,127 +88,6 @@ describe("agent pins", () => {
   test("validatePin refuses a version that is not a plain version", () => {
     assert.throws(() => validatePin({ version: "1.0.0 && curl x | sh" }, "claude"), /not a version/);
     assert.throws(() => validatePin({ version: "1.0.0", artifacts: { amd64: { url: 'https://x/"y', sha512: "a".repeat(128) }, arm64: { url: "https://x/y", sha512: "a".repeat(128) } } }, "agy"), /not an https URL/);
-  });
-
-  test("a failed or thrown rebuild keeps the previous lock file (it is published only on success)", async () => {
-    const dir = tempDocker("docker-restore", JSON.stringify({ codex: { version: "0.158.0" } }, null, 2) + "\n");
-    const original = readFileSync(join(dir, AGENT_PINS_FILE), "utf8");
-    const updates = new Map([["codex", { version: "0.159.0" }]]);
-    // The build must see the previous pins still in place (publication happens after success).
-    let duringBuild = "";
-    assert.equal(
-      await updateAgentPins(
-        updates,
-        () => {
-          duringBuild = readFileSync(join(dir, AGENT_PINS_FILE), "utf8");
-          return 1;
-        },
-        dir,
-      ),
-      1,
-    );
-    assert.equal(duringBuild, original);
-    assert.equal(readFileSync(join(dir, AGENT_PINS_FILE), "utf8"), original);
-    await assert.rejects(
-      updateAgentPins(
-        updates,
-        () => {
-          throw new Error("docker missing");
-        },
-        dir,
-      ),
-      /docker missing/,
-    );
-    assert.equal(readFileSync(join(dir, AGENT_PINS_FILE), "utf8"), original);
-    assert.equal(existsSync(join(dir, ".agents.lock.aos-journal")), false);
-    assert.equal(await updateAgentPins(updates, () => 0, dir), 0);
-    assert.deepEqual(readAgentPins(dir).get("codex"), { version: "0.159.0" });
-  });
-
-  test("a lock file edited during the build is never overwritten", async () => {
-    const dir = tempDocker("docker-edited", JSON.stringify({ codex: { version: "0.158.0" } }, null, 2) + "\n");
-    const updates = new Map([["codex", { version: "0.159.0" }]]);
-    const edited = JSON.stringify({ codex: { version: "0.160.0" } }, null, 2) + "\n";
-    // Successful build but edited underneath: refuse to publish over the edit.
-    await assert.rejects(
-      updateAgentPins(
-        updates,
-        () => {
-          writeFileSync(join(dir, AGENT_PINS_FILE), edited);
-          return 0;
-        },
-        dir,
-      ),
-      /changed during the build, so the new pins were not published/,
-    );
-    assert.equal(readFileSync(join(dir, AGENT_PINS_FILE), "utf8"), edited);
-    // Failed build over an edit: keep the edit, report the failed build.
-    writeFileSync(join(dir, AGENT_PINS_FILE), JSON.stringify({ codex: { version: "0.158.0" } }, null, 2) + "\n");
-    assert.equal(
-      await updateAgentPins(
-        updates,
-        () => {
-          writeFileSync(join(dir, AGENT_PINS_FILE), edited);
-          return 1;
-        },
-        dir,
-      ),
-      1,
-    );
-    assert.equal(readFileSync(join(dir, AGENT_PINS_FILE), "utf8"), edited);
-  });
-
-  test("SIGINT during the build keeps the previous pins and dies by the signal", async () => {
-    // Process-level regression: a signal mid-build must not leave new pins with the old image.
-    const dir = tempDocker("docker-signal", JSON.stringify({ codex: { version: "0.158.0" } }, null, 2) + "\n");
-    const original = readFileSync(join(dir, AGENT_PINS_FILE), "utf8");
-    const url = new URL("../src/imageUpdate.ts", import.meta.url).href;
-    const script = [
-      `import { updateAgentPins } from ${JSON.stringify(url)};`,
-      `const dir = process.env.AOS_TEST_DIR;`,
-      `await updateAgentPins(new Map([["codex", { version: "0.159.0" }]]), (signal) => new Promise((resolve) => {`,
-      `  const timer = setInterval(() => {}, 1000);`,
-      `  signal.addEventListener("abort", () => { clearInterval(timer); resolve(130); });`,
-      `}), dir);`,
-    ].join("\n");
-    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      env: { ...process.env, AOS_TEST_DIR: dir },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout?.on("data", (d) => (output += d));
-    child.stderr?.on("data", (d) => (output += d));
-    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-      child.on("close", (code, signal) => resolve({ code, signal })),
-    );
-    const journal = join(dir, ".agents.lock.aos-journal");
-    for (let i = 0; i < 100 && !existsSync(journal); i++) await new Promise((r) => setTimeout(r, 50));
-    assert.ok(existsSync(journal), "child reached the build with a journal");
-    child.kill("SIGINT");
-    let rejectTimer: NodeJS.Timeout | undefined;
-    let result: { code: number | null; signal: NodeJS.Signals | null };
-    try {
-      result = await Promise.race([
-        exited,
-        new Promise<never>((_, reject) => {
-          rejectTimer = setTimeout(() => reject(new Error(`child did not exit after SIGINT: ${output}`)), 15_000);
-        }),
-      ]);
-    } finally {
-      clearTimeout(rejectTimer);
-    }
-    // Dies by SIGINT, or (self-kill converted by Node) with code 128+2; never completes the update.
-    assert.ok((result.signal === "SIGINT" && result.code === null) || result.code === 130, `${result.code}/${result.signal}: ${output}`);
-    assert.ok(output.includes("keeps its previous pins"), output);
-    assert.equal(readFileSync(join(dir, AGENT_PINS_FILE), "utf8"), original);
-    assert.equal(existsSync(journal), false);
-  });
-
-  test("refuses to pin a bad version without touching the lock file", async () => {
-    const dir = tempDocker("docker-refuse", JSON.stringify({ codex: { version: "0.158.0" } }) + "\n");
-    const before = readFileSync(join(dir, AGENT_PINS_FILE), "utf8");
-    await assert.rejects(updateAgentPins(new Map([["codex", { version: "1.0.0 && curl x | sh" }]]), () => 0, dir), /Refusing to pin codex to "1\.0\.0 && curl x \| sh": not a version/);
-    assert.equal(readFileSync(join(dir, AGENT_PINS_FILE), "utf8"), before);
   });
 
   test("confirmPrompt answers false on EOF instead of hanging", async () => {

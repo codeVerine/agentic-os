@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { AosError } from "./errors.ts";
-import { readTextFileInside, withFileLock, withSyncFileLock, writePrivateFileAtomic } from "./fsutil.ts";
+import { lockPathForFile, readTextFileInside, withFileLock, withSyncFileLock, writePrivateFileAtomic } from "./fsutil.ts";
 
 /**
  * Adds `value` to the JSON list at `key` of `root/file`, creating the file or the list when absent. A list that

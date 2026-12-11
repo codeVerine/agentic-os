@@ -152,10 +152,13 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
     // with the provider setting, counts as ready.
     const agyKeyUsable = name === "agy" && !loggedIn && keys.includes("GEMINI_API_KEY") && agyUsesGeminiKey(agentDir);
     const ready = loggedIn || (name === "agy" ? agyKeyUsable : keys.length > 0);
+    const agySettings = join(agentDir, "antigravity-cli", "settings.json");
     const hint =
-      name === "agy" && !loggedIn && keys.length > 0 && !agyKeyUsable
-        ? `set "modelProvider": "gemini" in ${join(agentDir, "antigravity-cli", "settings.json")} or run "aos secrets login agy"`
-        : `run "aos secrets login ${name}" or add a key to ${paths.secretsEnv}`;
+      name === "agy" && !loggedIn && !keys.includes("GEMINI_API_KEY")
+        ? `add GEMINI_API_KEY to ${paths.secretsEnv} with "modelProvider": "gemini" in ${agySettings}, or run "aos secrets login agy"`
+        : name === "agy" && !loggedIn && keys.length > 0 && !agyKeyUsable
+          ? `set "modelProvider": "gemini" in ${agySettings} or run "aos secrets login agy"`
+          : `run "aos secrets login ${name}" or add a key to ${paths.secretsEnv}`;
     report(ready ? "ok" : "warn", name, ready ? parts.join("; ") : `${parts.join("; ")}: ${hint}`);
   }
 
