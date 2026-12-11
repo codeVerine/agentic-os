@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import {
+  CLEAR_LINE,
+  findTrustedPs,
   FRAME_INTERVAL_MS,
-  frameClearSequence,
   type LaunchPhase,
   parseProgressMessage,
   SPINNER_FRAMES,
@@ -30,9 +32,9 @@ let phaseStartedAt = startedAt;
 let frame = 0;
 let visible = false;
 let drawn = false;
-let drawnLength = 0;
 let stopping = false;
 let stopped = false;
+let muted = false;
 
 const writeAll = (fd: number, text: string): void => {
   const buffer = Buffer.from(text, "utf8");
@@ -63,32 +65,64 @@ const columns = (): number => process.stderr.columns ?? 80;
 
 function clearFrame(): void {
   if (!drawn) return;
-  writeTerminal("stderr", frameClearSequence(drawnLength, columns()));
+  // Single-row erase only, deliberately: predicting how many rows a resize rewrapped the
+  // frame onto can erase a row of real output on a non-reflowing terminal. A fragment may
+  // survive on a reflowing terminal; losing other content must not.
+  writeTerminal("stderr", CLEAR_LINE);
   drawn = false;
-  drawnLength = 0;
 }
 
-/** Final shutdown latch: clear the frame once, stop rendering, confirm on fd 3. Idempotent. */
-function finish(): void {
+/**
+ * True when this child's process group is still the foreground group of its terminal,
+ * checked with the trusted ps at the moment it matters (parent loss, SIGCONT). Any doubt
+ * (no ps, unparseable, not a TTY parent process) is treated as not foreground by callers
+ * that gate a clear on it.
+ */
+function stillForeground(): boolean {
+  try {
+    const ps = findTrustedPs();
+    if (!ps) return false;
+    const result = spawnSync(ps, ["-o", "tpgid=,pgid=", "-p", String(process.pid)], { encoding: "utf8", timeout: 2_000 });
+    if (result.status !== 0 || typeof result.stdout !== "string") return false;
+    const parts = result.stdout.trim().split(/\s+/);
+    const tpgid = Number(parts[0]);
+    const pgid = Number(parts[1]);
+    return Number.isInteger(tpgid) && tpgid > 0 && tpgid === pgid;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Final shutdown latch: clear the frame once, stop rendering, confirm on fd 3. Idempotent.
+ * On the EOF path (parent gone) with a real TTY, clear only if this group is still the
+ * foreground owner; if the shell already reclaimed the terminal, writing would erase its
+ * new prompt, so leave the frame instead.
+ */
+function finish(fromEof: boolean): void {
   if (stopped) return;
   stopped = true;
   stopping = true;
   clearTimeout(startTimer);
   clearInterval(frameTimer);
-  try {
-    clearFrame();
-  } catch {
-    // writeTerminal already exits on failure; this guards only the bookkeeping above it.
-  }
+  const mayClear = !fromEof || process.stderr.isTTY !== true || stillForeground();
+  if (mayClear) {
+    try {
+      clearFrame();
+    } catch {
+      // writeTerminal already exits on failure; this guards only the bookkeeping above it.
+    }
+  } else {
+    drawn = false;
+    }
   ack("stopped");
 }
 
 function draw(): void {
-  if (!visible || stopping) return;
+  if (!visible || stopping || muted) return;
   const line = spinnerLine({ phase, startedAt, phaseStartedAt, now: Date.now(), frame, columns: columns() });
-  writeTerminal("stderr", (drawn ? frameClearSequence(drawnLength, columns()) : "") + line);
+  writeTerminal("stderr", (drawn ? CLEAR_LINE : "") + line);
   drawn = true;
-  drawnLength = Array.from(line).length;
 }
 
 process.on("uncaughtException", () => {
@@ -112,11 +146,14 @@ process.on("SIGINT", beginShutdown);
 process.on("SIGHUP", beginShutdown);
 process.on("SIGTERM", beginShutdown);
 process.on("SIGWINCH", () => {
-  // A resize may have rewrapped the visible frame onto several rows; erase all of it
-  // (frameClearSequence accounts for the new width), then draw fresh at the new width.
   if (!drawn || stopping) return;
   clearFrame();
   draw();
+});
+// Resuming a backgrounded job sends SIGCONT to the group: re-check foreground ownership and
+// stay silent (no draws, no erases) while the shell owns the terminal.
+process.on("SIGCONT", () => {
+  muted = process.stderr.isTTY === true && !stillForeground();
 });
 
 const startTimer = setTimeout(() => {
@@ -141,7 +178,7 @@ lines.on("line", (line) => {
     return;
   }
   if (message.type === "stop") {
-    finish();
+    finish(false);
     return;
   }
   // note: clear the frame row, print the text above where the spinner resumes. In shutdown
@@ -155,6 +192,6 @@ lines.on("close", () => {
   // EOF means the parent is gone or stopping: queued lines above have already been handled,
   // so clear the frame and confirm. Do not process.exit here; with no open handles the
   // process ends by itself, after synchronous writes above have landed.
-  finish();
+  finish(true);
 });
 

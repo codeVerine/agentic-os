@@ -7,14 +7,14 @@ import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import {
   CLEAR_LINE,
-  frameClearSequence,
+  findTrustedPs,
+  foregroundOwned,
   LAUNCH_PHASES,
   ownsForegroundTerminal,
-  parseForegroundPids,
   parseProgressMessage,
+  parsePsForeground,
   PHASE_MESSAGES,
   progressEnabled,
-  sameTerminalDevice,
   SPINNER_FRAMES,
   spinnerLine,
   startLaunchProgress,
@@ -129,23 +129,17 @@ describe("launch progress pure parts", () => {
     assert.equal(Array.from(line).length, 9);
   });
 
-  test("frameClearSequence erases every row of a rewrapped frame", () => {
-    assert.equal(frameClearSequence(35, 80), CLEAR_LINE);
-    assert.equal(frameClearSequence(0, 80), CLEAR_LINE);
-    const twoRows = frameClearSequence(100, 80);
-    assert.equal(occurrences(twoRows, "\x1b[2K"), 2);
-    assert.equal(occurrences(twoRows, "\x1b[1A"), 1);
-    const threeRows = frameClearSequence(161, 80);
-    assert.equal(occurrences(threeRows, "\x1b[2K"), 3);
-    assert.equal(occurrences(threeRows, "\x1b[1A"), 2);
-  });
-
-  test("foreground terminal helpers parse ps output and compare devices", () => {
-    assert.deepEqual(parseForegroundPids("123 456"), { tpgid: 123, pgid: 456 });
-    assert.equal(parseForegroundPids("nope"), undefined);
-    assert.equal(sameTerminalDevice(5, 5), true);
-    assert.equal(sameTerminalDevice(5, 6), false);
-    assert.equal(sameTerminalDevice(0, 6), true);
+  test("foreground helpers parse ps output, require the controlling terminal, and use a trusted ps path", () => {
+    assert.deepEqual(parsePsForeground("123 456 ttys003"), { tpgid: 123, pgid: 456, tty: "ttys003" });
+    assert.equal(parsePsForeground("nope"), undefined);
+    const fg = { tpgid: 456, pgid: 456, tty: "ttys003" };
+    assert.equal(foregroundOwned(fg, "ttys003", "ttys003"), true);
+    assert.equal(foregroundOwned({ ...fg, tpgid: 999 }, "ttys003", "ttys003"), false);
+    assert.equal(foregroundOwned({ ...fg, tty: "?" }, "ttys003", "ttys003"), false);
+    assert.equal(foregroundOwned(fg, "ttys004", "ttys004"), false);
+    assert.equal(foregroundOwned(fg, "ttys003", undefined), false);
+    const ps = findTrustedPs();
+    assert.ok(ps === undefined || ps.startsWith("/"), `ps must be an absolute path, got ${ps}`);
     assert.equal(typeof ownsForegroundTerminal(), "boolean");
   });
 
@@ -153,7 +147,9 @@ describe("launch progress pure parts", () => {
     const launch = readFileSync(fileURLToPath(new URL("../src/launch.ts", import.meta.url)), "utf8");
     const body = launch.slice(launch.indexOf("async function runLaunch"));
     assert.ok(body.indexOf("await progress.stop()") < body.indexOf("writeEnvFile("));
-    assert.match(body, /finally \{\s*await progress\.stop\(\);/);
+    const finallyBlock = body.slice(body.indexOf("} finally {"));
+    assert.ok(finallyBlock.indexOf("heartbeatChild?.kill()") < finallyBlock.indexOf("await progress.stop()"));
+    assert.ok(finallyBlock.indexOf("rmSync(envFile") < finallyBlock.indexOf("await progress.stop()"));
   });
 
   test("parseProgressMessage accepts valid messages and rejects invalid ones", () => {
@@ -226,6 +222,21 @@ describe("launch spinner child", () => {
     run.child.stdin?.end();
     const { code } = await waitForExit(run, 5_000);
     assert.equal(code, 0);
+  });
+
+  // Resize policy: erase only the spinner row. Predicting rewrap rows would erase real
+  // output above the frame on a non-reflowing terminal.
+  test("SIGWINCH redraws without ever erasing above the spinner row", async () => {
+    const run = spawnSpinner();
+    run.child.stdin?.write(JSON.stringify({ type: "phase", phase: "container" }) + "\n");
+    await waitFor(() => run.stderr.includes("aos: starting the container"), 5_000, "spinner frame");
+    run.child.kill("SIGWINCH");
+    await sleep(350);
+    run.child.stdin?.end();
+    const { code } = await waitForExit(run, 5_000);
+    assert.equal(code, 0);
+    assert.ok(!run.stderr.includes("\x1b[1A"), JSON.stringify(run.stderr.slice(-120)));
+    assert.ok(run.stderr.endsWith(CLEAR_LINE));
   });
 
   test("draws nothing when stdin ends within the start delay", async () => {
@@ -347,7 +358,9 @@ describe("launch progress controller", () => {
     );
     assert.ok(Date.now() - started < 10_000, `stop took ${Date.now() - started}ms`);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(occurrences(result.stderr, "aos: pending warning\n"), 1, result.stderr);
+    // On this path pending diagnostics are dropped rather than written to a terminal the
+    // child may be blocked on; cleanup and handoff stay bounded.
+    assert.equal(occurrences(result.stderr, "aos: pending warning"), 0, result.stderr);
     assert.ok(result.stderr.endsWith("after-stop\n"), JSON.stringify(result.stderr.slice(-60)));
     assert.ok(!result.stderr.includes(CLEAR_LINE), "parent must not clear the terminal on the timeout path");
   });
@@ -513,5 +526,136 @@ describe("launch progress controller", () => {
     assert.equal(signal, "SIGKILL");
     assert.ok(stderr.endsWith(CLEAR_LINE), JSON.stringify(stderr.slice(-60)));
     assert.equal(tailAfterClear(stderr), "");
+  });
+
+  // Regression: exit event can beat unread ack bytes. A child that prints a note, acks it,
+  // stops, and exits at once must not have the note replayed by the parent.
+  test("exit with unread acknowledgements does not replay a printed note", () => {
+    const fake = writeFake(
+      "print-ack-stop-exit.mjs",
+      [
+        `import { writeSync } from "node:fs";`,
+        `import { createInterface } from "node:readline";`,
+        `createInterface({ input: process.stdin }).on("line", (line) => {`,
+        `  let msg; try { msg = JSON.parse(line); } catch { return; }`,
+        `  if (msg.type === "note") {`,
+        `    try { writeSync(2, msg.text); } catch {}`,
+        `    try { writeSync(3, "note:" + msg.seq + "\\n"); } catch {}`,
+        `  } else if (msg.type === "stop") {`,
+        `    try { writeSync(2, ${JSON.stringify(CLEAR_LINE)}); } catch {}`,
+        `    try { writeSync(3, "stopped\\n"); } catch {}`,
+        `    process.exit(0);`,
+        `  }`,
+        `});`,
+        ``,
+      ].join("\n"),
+    );
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `console.error("aos: printed warning");`,
+        `await p.stop();`,
+        `console.error("done");`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: printed warning"), 1, result.stderr);
+    assert.ok(result.stderr.endsWith("done\n"));
+  });
+
+  // Regression: SIGTERM during a delayed stop must not strand the exit-cleanup diagnostic
+  // in the pending map behind an ended stdin pipe.
+  test("a signal during stop still prints the exit cleanup diagnostic", () => {
+    const fake = writeFake(
+      "delayed-ack-signal.mjs",
+      [
+        `import { writeSync } from "node:fs";`,
+        `import { createInterface } from "node:readline";`,
+        `try { writeSync(2, "⠹ aos: starting the container (0s)"); } catch {}`,
+        `createInterface({ input: process.stdin }).on("line", (line) => {`,
+        `  if (!line.includes('"stop"')) return;`,
+        `  setTimeout(() => { try { writeSync(3, "stopped\\n"); } catch {} process.exit(0); }, 800);`,
+        `});`,
+        `setInterval(() => {}, 1000);`,
+        ``,
+      ].join("\n"),
+    );
+    const result = runScript(
+      [
+        `import { cleanupOnExit } from ${JSON.stringify(exitModule)};`,
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `cleanupOnExit(() => console.error("aos: could not remove the container"));`,
+        `await new Promise((resolve) => setTimeout(resolve, 400));`,
+        `const stopping = p.stop();`,
+        `await new Promise((resolve) => setTimeout(resolve, 100));`,
+        `process.kill(process.pid, "SIGTERM");`,
+        `await stopping;`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 143, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: could not remove the container"), 1, result.stderr);
+  });
+
+  // A warning queued ahead of the stop message drains through the child on parent exit.
+  test("a queued critical warning drains to the terminal on forced parent exit", () => {
+    const fake = writeFake(
+      "drain-on-close.mjs",
+      [
+        `import { writeSync } from "node:fs";`,
+        `import { createInterface } from "node:readline";`,
+        `const queued = [];`,
+        `const rl = createInterface({ input: process.stdin });`,
+        `rl.on("line", (line) => {`,
+        `  let msg; try { msg = JSON.parse(line); } catch { return; }`,
+        `  if (msg.type === "note") queued.push(msg.text);`,
+        `});`,
+        `rl.on("close", () => {`,
+        `  try { writeSync(2, queued.join("")); } catch {}`,
+        `  process.exit(0);`,
+        `});`,
+        `setInterval(() => {}, 1000);`,
+        ``,
+      ].join("\n"),
+    );
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `await new Promise((resolve) => setTimeout(resolve, 400));`,
+        `console.error("aos: critical queued warning");`,
+        `process.kill(process.pid, "SIGTERM");`,
+        `setTimeout(() => {}, 10_000);`,
+      ].join("\n"),
+    );
+    assert.equal(result.signal, "SIGTERM", result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: critical queued warning"), 1, result.stderr);
+  });
+
+  // Renderer stalls after drawing and never confirms: stop stays bounded and the pending
+  // heartbeat warning is dropped rather than joined onto the frame row.
+  test("a renderer stalled after drawing times out without joined fallback output", () => {
+    const fake = writeFake(
+      "stalls-after-frame.mjs",
+      `import { writeSync } from "node:fs";\ntry { writeSync(2, "⠹ aos: starting the container (0s)"); } catch {}\nsetInterval(() => {}, 1000);\n`,
+    );
+    const started = Date.now();
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true, spinnerPath: ${JSON.stringify(fake)} });`,
+        `await new Promise((resolve) => setTimeout(resolve, 400));`,
+        `const stopping = p.stop();`,
+        `await new Promise((resolve) => setTimeout(resolve, 100));`,
+        `console.error("aos: heartbeat warning");`,
+        `await stopping;`,
+        `console.error("after-stop");`,
+      ].join("\n"),
+    );
+    assert.ok(Date.now() - started < 10_000, `stop took ${Date.now() - started}ms`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!result.stderr.includes("(0s)aos: heartbeat warning"), result.stderr);
+    assert.ok(result.stderr.endsWith("after-stop\n"), JSON.stringify(result.stderr.slice(-60)));
   });
 });
