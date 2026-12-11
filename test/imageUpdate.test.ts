@@ -56,6 +56,7 @@ describe("agent pins", () => {
 
   test("pins written sorted read back the same", () => {
     const dir = tempDocker("docker-reread", "{}\n");
+    process.env.XDG_CACHE_HOME = join(dir, "cache-home");
     writeAgentPins(
       new Map([
         ["pi", { version: "0.87.1" }],
