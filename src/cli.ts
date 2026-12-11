@@ -43,13 +43,16 @@ const USAGE = `Usage: aos <command>
                                       interface in it (agents: ${AGENT_NAMES.join(", ")})
   aos <agent> --here [args]           Same, but run in the current directory with no worktree
                                        (unprotected: the agent can write your real .git)
+  aos <agent> --git-init [args]       Same, and when the folder is not a git repository or has no commits,
+                                      run git init and make a first commit without asking (for scripts)
   aos worktree <list|merge|rm|prune> [args]
                                       Manage this project's aos-leased worktrees; run without args
                                       for details
 
 Agents run inside a hardened Docker container. Run agent commands from any
-directory inside a git repository with at least one commit; arguments after
-the agent name go to the agent CLI. Each launch gets its own git worktree from
+directory inside a git repository. In a folder with no repository or no commits,
+aos offers to make one and a first commit, and then offers a private GitHub repository;
+arguments after the agent name go to the agent CLI. Each launch gets its own git worktree from
 aos's own treehouse pool, on a fresh branch under aos/ with a private git directory
 the agent's commits are imported from; an agent's own resume/continue flags land
 back in the worktree that conversation belongs to. "aos <agent> --here" skips

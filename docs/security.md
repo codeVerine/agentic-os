@@ -183,6 +183,7 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
 | 5 | `index-pack` and fsck parse agent-supplied pack data during import | Same exposure as fetching from any remote; objects are checked |
 | 6 | Host git calls aos makes for session setup and commit import (`rev-parse`, `config`, `rev-list`, bundle application) | All run with `core.hooksPath=/dev/null` and `core.fsmonitor=false`; the import container has no network and only the session git dir mounted read-only |
 | 7 | Agent state mounts (`secrets/<agent>`) | Out of scope here; see the file I/O hardening work |
+| 8 | First-commit bootstrap in a folder with no repository or no commits (git init, add, commit; after a "yes", gh repo create and git push) | Asks first; hook-safe host git with GIT_CEILING_DIRECTORIES so a parent repository is never used; secret-looking, private-key, large and nested-repository files are left out; gh runs with the user's own auth for github.com only; push only after an explicit "yes" at a terminal; never in the home folder or the aos state |
 
 ## Deferred work
 

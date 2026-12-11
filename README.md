@@ -121,8 +121,7 @@ aos secrets login opencode
 aos secrets login pi
 
 mkdir -p ~/code/demo && cd ~/code/demo
-git init && git commit --allow-empty -m "Start demo"
-aos pi                 # Pi's own interface, running in Docker, on this project
+aos pi                 # offers git init and a first commit, then opens Pi on this project
 ```
 
 Set `AOS_ROOT` to use a directory other than `~/AgenticOS`.
@@ -132,8 +131,14 @@ only a convenient optional place for projects. The project is the git repository
 `aos` in. Only that folder is mounted into the container (or, without `--here`, only the worktree `aos` leased
 for it). The agent starts in the same subdirectory you ran it from, or at the worktree root when that
 subdirectory does not exist in the worktree, such as an untracked or ignored directory. The repository needs
-at least one commit (a Sandcastle requirement); a directory outside a git repository is refused and `aos`
-never runs `git init` for you.
+at least one commit. In a folder that is not a repository, or a repository root with no commits, `aos` shows
+what it will commit and asks before it runs `git init` and makes a first commit. It leaves out secret-looking
+files (such as `.env` and `*.pem`), files with a private key, files over 50 MiB and nested repositories, and
+lists them in `.git/info/exclude`. It adds a small `.gitignore` when there is none. Then, if `gh` is installed
+and logged in, it offers to create a private GitHub repository and push; say no to keep the repository local.
+With no terminal to ask in, `aos` fails unless you pass `--git-init`, which makes the repository and commit but
+never creates a remote or pushes. It never does this in your home folder, in a subfolder of another repository,
+or inside `AOS_ROOT` outside `projects/`.
 
 A linked worktree (`git worktree add`, including one `aos` itself leased from treehouse) works as the
 launch directory too: Sandcastle also mounts the main repository's `.git` at its host path so git inside the
@@ -173,6 +178,7 @@ aos opencode --help
 | `aos secrets login <agent> [args]` | Runs the agent's own login flow in a throwaway `aos-dev` container that mounts only that agent's login directory. Extra arguments go to the agent's login command. |
 | `aos claude` / `aos codex` / `aos opencode` / `aos pi` `[args]` | Leases a fresh worktree from the project's treehouse pool and opens the agent's interactive interface in it. See "Worktrees". |
 | `aos claude --here` / etc. `[args]` | Opens the agent's interactive interface in the current directory, no worktree. |
+| `aos claude --git-init` / etc. `[args]` | Same as aos claude, and makes a git repository and first commit without asking when the folder has none. Never creates a remote. |
 | `aos worktree list` | Lists this project's aos-leased worktrees: id, agent, lease state, branch, clean/dirty, merged/unmerged. A session whose commits are waiting to be imported is imported first (or marked `unsynced` while its agent still runs). |
 | `aos worktree merge <id>` | Imports that session's commits, then merges its branch, locally, into the branch checked out in the project's main checkout, whichever of its worktrees you run the command from. |
 | `aos worktree rm <id> [--force]` | (Also spelled `remove`.) Returns the lease, removes the session's git directory and deletes the branch. Imports the session's commits first, and refuses while an `aos` process is still running an agent in it (even `--force` cannot override a live launcher), or on uncommitted changes or a branch not yet merged into the main checkout's current branch, unless `--force`. Removal also refuses while a container from an earlier launch of that worktree still exists on the Docker daemon recorded with the lease (or while that daemon's state cannot be confirmed); restore that endpoint and stop the container there to proceed, or use `--force` to discard the lease without confirming Docker state, accepting that a surviving container could still write to the folder. Run from the main checkout or any of its worktrees, it checks against the main checkout. A worktree whose treehouse lease already ended outside `aos` is left alone, since its folder may now belong to another session; only its record and branch are removed. |

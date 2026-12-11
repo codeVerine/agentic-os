@@ -200,7 +200,7 @@ function gitRoot(dir: string): string {
   const top = gitOrEmpty(dir, "rev-parse", "--show-toplevel");
   if (top === "") {
     throw new AosError(
-      `${dir} is not inside a git repository. aos needs a git repository with at least one commit: run "git init" and make a first commit in your project, then run the command again.`,
+      `${dir} is not inside a git repository. Run "aos <agent>" here to make one with a first commit, or run "git init" and make a first commit yourself, then run the command again.`,
     );
   }
   return realpathOrThrow(top, `Git repository root ${top} does not exist.`);
