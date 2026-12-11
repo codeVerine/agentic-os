@@ -99,6 +99,12 @@ export interface LaunchProgress {
    */
   say(text: string): Promise<void>;
   /**
+   * After exit-time resource cleanup has run, flush notes buffered during a draining
+   * stop. A no-op unless the exit guard already restored direct output. Cleanup code
+   * calls this last; the exit guard itself never writes to the terminal.
+   */
+  flushAfterCleanup(): void;
+  /**
    * Lets the child clear its line and confirm it will write nothing more, restores direct
    * terminal output, then prints anything buffered during the drain. Idempotent (later calls
    * return the first call's promise). Never rejects, and never waits without a bound.
@@ -126,6 +132,7 @@ const NOOP_PROGRESS: LaunchProgress = {
     process.stderr.write(text.endsWith("\n") ? text : text + "\n");
     return Promise.resolve();
   },
+  flushAfterCleanup() {},
   stop: () => Promise.resolve(),
 };
 
@@ -177,6 +184,9 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     const rawExited = new Promise<void>((resolve) => {
       const done = (): void => {
         alive = false;
+        // Enter buffering at first observation of renderer exit, before the ack drain
+        // finishes: a diagnostic in that interval must not print direct on the stale row.
+        if (!ackReceived) draining = true;
         resolve();
       };
       child.once("exit", done);
@@ -341,20 +351,21 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     };
 
     // Runs before any later exit listener (registered in startLaunchProgress, before
-    // cleanupOnExit).
-    // - Stop already draining (or child dead and buffering): no stop continuation will run
-    //   after process.exit(), so restore direct output and flush pending notes straight
-    //   to stderr now; later cleanup diagnostics then print direct too. Setup diagnostics
-    //   are never silently dropped on a signal.
+    // cleanupOnExit). This guard never writes to the terminal: a write here could block
+    // on a paused terminal ahead of resource cleanup.
+    // - Stop already draining (or child dead and buffering): restore direct output so
+    //   cleanup diagnostics print, and preserve pending notes in the map. The launch
+    //   cleanup callback flushes them via flushAfterCleanup() after resources are done.
     // - Otherwise keep output redirected so later exit diagnostics reach the child in
     //   order, and tell the child to stop (it clears, drains queued notes, and exits at
     //   stdin EOF when this process dies).
+    let guardRestored = false;
     const guardOnExit = (): void => {
       try {
         if (ackReceived) return;
         if (!alive || draining) {
+          guardRestored = true;
           restore();
-          flushPending();
           return;
         }
         send({ type: "stop" });
@@ -386,6 +397,11 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
           setTimeout(() => flushNote(seq), STOP_TIMEOUT_MS);
           if (!send({ type: "note", stream: "stderr", text: line, seq }, () => flushNote(seq))) flushNote(seq);
         }),
+      flushAfterCleanup(): void {
+        if (!guardRestored) return;
+        restore();
+        flushPending();
+      },
       stop: () =>
         (stopping ??= (async () => {
           // Buffer new diagnostics instead of restoring first: output printed in the gap
