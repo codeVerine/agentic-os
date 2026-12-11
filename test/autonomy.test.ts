@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { AGENT_NAMES, AGENTS } from "../src/agents.ts";
+import { AGENT_NAMES, AGENT_SPECS, agentSpec } from "../src/agents.ts";
 import { applyDefaults, fillMissing } from "../src/defaults.ts";
-import { trustCodexProject } from "../src/trust.ts";
+import { addJsonListEntry, trustCodexProject } from "../src/trust.ts";
 import { fileMode } from "./helpers.ts";
 
 describe("fillMissing", () => {
@@ -128,35 +128,94 @@ describe("trustCodexProject", () => {
   });
 });
 
+describe("addJsonListEntry", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aos-jsonlist-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("creates the file mode 0600, appends once, and keeps other keys and user entries", async () => {
+    const root = join(dir, "create");
+    mkdirSync(root);
+    await addJsonListEntry(root, "settings.json", "trustedWorkspaces", "/home/agent/projects/a");
+    const path = join(root, "settings.json");
+    assert.equal(fileMode(path), 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { trustedWorkspaces: ["/home/agent/projects/a"] });
+    await addJsonListEntry(root, "settings.json", "trustedWorkspaces", "/home/agent/projects/a");
+    await addJsonListEntry(root, "settings.json", "trustedWorkspaces", "/home/agent/projects/b");
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { trustedWorkspaces: ["/home/agent/projects/a", "/home/agent/projects/b"] });
+
+    writeFileSync(path, JSON.stringify({ theme: "dark", trustedWorkspaces: ["/mine"] }));
+    await addJsonListEntry(root, "settings.json", "trustedWorkspaces", "/home/agent/projects/c");
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { theme: "dark", trustedWorkspaces: ["/mine", "/home/agent/projects/c"] });
+  });
+
+  test("refuses a non-list value and a symlinked file", async () => {
+    const root = join(dir, "bad");
+    mkdirSync(root);
+    const path = join(root, "settings.json");
+    writeFileSync(path, JSON.stringify({ trustedWorkspaces: "nope" }));
+    await assert.rejects(addJsonListEntry(root, "settings.json", "trustedWorkspaces", "/x"), /"trustedWorkspaces" must be a list/);
+    assert.equal(readFileSync(path, "utf8"), JSON.stringify({ trustedWorkspaces: "nope" }));
+
+    const linkRoot = join(dir, "link");
+    mkdirSync(linkRoot);
+    const target = join(dir, "target.json");
+    writeFileSync(target, "{}");
+    symlinkSync(target, join(linkRoot, "settings.json"));
+    await assert.rejects(addJsonListEntry(linkRoot, "settings.json", "trustedWorkspaces", "/x"), /symlink/);
+    assert.equal(readFileSync(target, "utf8"), "{}");
+  });
+});
+
 describe("agent autonomy defaults", () => {
   test("Claude Code starts in bypass-permissions mode without its warning dialog or trust prompt", () => {
-    assert.deepEqual(AGENTS.claude.autonomyDefaults, [
+    assert.deepEqual(agentSpec("claude").autonomyDefaults, [
       {
         file: "settings.json",
         values: { permissions: { defaultMode: "bypassPermissions" }, skipDangerousModePermissionPrompt: true },
       },
     ]);
-    assert.equal(AGENTS.claude.launchEnv.CLAUDE_CODE_SANDBOXED, "1");
+    assert.equal(agentSpec("claude").launchEnv.CLAUDE_CODE_SANDBOXED, "1");
   });
 
   test("OpenCode allows everything from the lowest layer of its global config", () => {
-    assert.deepEqual(AGENTS.opencode.autonomyDefaults, [
+    assert.deepEqual(agentSpec("opencode").autonomyDefaults, [
       { file: "config/config.json", values: { permission: { "*": "allow" } } },
     ]);
   });
 
   test("Pi loads project resources without asking", () => {
-    assert.deepEqual(AGENTS.pi.autonomyDefaults, [{ file: "settings.json", values: { defaultProjectTrust: "always" } }]);
+    assert.deepEqual(agentSpec("pi").autonomyDefaults, [{ file: "settings.json", values: { defaultProjectTrust: "always" } }]);
   });
 
   test("Codex takes its defaults from the image, and only its project trust from aos", () => {
-    assert.deepEqual(AGENTS.codex.autonomyDefaults, []);
-    assert.equal(AGENTS.codex.trustProject, trustCodexProject);
+    assert.deepEqual(agentSpec("codex").autonomyDefaults, []);
+    assert.equal(agentSpec("codex").trustProject, trustCodexProject);
+  });
+
+  test("Command Code starts in bypass mode", () => {
+    assert.deepEqual(agentSpec("command-code").autonomyDefaults, [
+      { file: "settings.json", values: { permissions: { defaultMode: "bypass" } } },
+    ]);
+  });
+
+  test("Antigravity proceeds without asking, in accept-edits mode", () => {
+    assert.deepEqual(agentSpec("agy").autonomyDefaults, [
+      {
+        file: "antigravity-cli/settings.json",
+        values: {
+          toolPermission: "always-proceed",
+          agentMode: "accept-edits",
+          allowNonWorkspaceAccess: true,
+          colorScheme: "terminal",
+          altScreenMode: "default",
+        },
+      },
+    ]);
   });
 
   test("default files are relative paths inside the agent's login directory", () => {
     for (const name of AGENT_NAMES) {
-      for (const { file } of AGENTS[name].autonomyDefaults) {
+      for (const { file } of agentSpec(name).autonomyDefaults) {
         assert.match(file, /^[A-Za-z0-9][A-Za-z0-9._/-]*$/);
         assert.ok(!file.split("/").includes(".."));
       }

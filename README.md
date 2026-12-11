@@ -3,7 +3,8 @@
 Personal agentic OS for software development.
 
 This repository holds `aos`, a small Node/TypeScript CLI. `aos` opens a coding agent's own interactive
-interface (Claude Code, Codex, OpenCode or Pi) for the project you are in, with the agent running in a
+interface (Claude Code, Codex, OpenCode, Pi, Command Code or Antigravity; Command Code and
+Antigravity are opt-in in the image) for the project you are in, with the agent running in a
 Docker container that `aos` starts and attaches to itself, instead of directly on the Mac. You `cd` into a
 project and run `aos pi` the same way you would run `pi`: the same interface, the same model picker, the same
 keys.
@@ -41,13 +42,24 @@ repository directly, the way earlier versions of `aos` always did. See "Worktree
 
 ## Agent CLI updates
 
-Use `aos image update` to change the versions of Claude Code, Codex, OpenCode and Pi pinned in
+Use `aos image update` to change the versions of the agent CLIs pinned in `docker/agents.lock.json` in
 `aos-dev:local`. The image disables Claude Code's background auto-updater, Codex's startup update check,
-OpenCode's automatic update checks and Pi's latest-version check. Do not run the agents' own upgrade
-commands inside the container.
+OpenCode's automatic update checks, Pi's latest-version check, Command Code's update check
+(`COMMANDCODE_SKIP_UPDATES`) and Antigravity's (`AGY_CLI_DISABLE_AUTO_UPDATE`). Do not run the agents'
+own upgrade commands inside the container.
 
 If you already have an image, run `aos image build` after upgrading aos to pick up these settings.
-Changes to `docker/` invalidate the image's context hash, even when the CLI versions have not changed.
+The image hash covers the generated Dockerfile and the files in `docker/` except the lock file, so a
+pin change for an agent that is not in your image does not invalidate it.
+
+### Agents in the image
+
+`aos image build --agents=<list>` chooses which agents the image contains: agent names, `default`
+(the four agents built by default) or `all`, comma-separated, for example
+`aos image build --agents=default,agy`. Command Code and Antigravity are opt-in; Antigravity is about
+340 MB installed. The image records its list in the `aos.agents` label. Without `--agents`, a rebuild
+keeps the current image's list, else it uses the defaults. `aos <agent>` and `aos secrets login <agent>`
+refuse an agent that is not in the image and print the build command that adds it.
 
 ## Persistent developer tools and browser
 
@@ -113,12 +125,15 @@ npm link               # puts `aos` on your PATH
 aos init               # creates projects, state/developer-tools, and private secrets
 aos treehouse install  # installs the pinned treehouse CLI into ~/AgenticOS/bin (no sudo)
 aos image build        # builds aos-dev:local with your Mac UID/GID (a few minutes the first time)
+aos image build --agents=default,command-code,agy   # optional: also include Command Code and Antigravity
 aos doctor             # checks Docker, the image, each agent's login and keys, and leftover containers
 
 aos secrets login codex      # once per agent you want to use (see below)
 aos secrets login claude
 aos secrets login opencode
 aos secrets login pi
+aos secrets login command-code   # optional, with the image built above
+aos secrets login agy            # optional, with the image built above
 
 mkdir -p ~/code/demo && cd ~/code/demo
 git init && git commit --allow-empty -m "Start demo"
@@ -164,14 +179,14 @@ aos opencode --help
 | --- | --- |
 | `aos init` | Creates `AOS_ROOT` with an optional `projects/`, `secrets/` (0700), `secrets/env` (0600) and one login directory per agent. Safe to re-run; it resets the secrets permissions. |
 | `aos doctor [--clean]` | Checks that Docker is reachable (including Docker Desktop's `~/.docker/run/docker.sock`), that `aos-dev:local` exists, matches your UID/GID and was built from this version of `docker/`, that `secrets/env` parses, whether GitHub access is configured and its key is usable, that `treehouse` is available (vendored `AOS_ROOT/bin/`, `AOS_TREEHOUSE_CMD` or `PATH`) and meets the minimum version, and which agents have a saved login or keys. It also reports stopped `aos-dev` containers left behind by sessions that could not clean up after themselves (for example after a `SIGKILL`, or a Docker restart, which shows as `Exited (255)`), and `aos doctor --clean` removes them. It only touches stopped containers that aos launched (labelled `aos.launch`) or old `sandcastle-*` containers from `aos-dev:local`, never a running session. |
-| `aos image build [docker build args]` | Builds `aos-dev:local` from `docker/Dockerfile` with `AGENT_UID`/`AGENT_GID` set to your Mac user, and labels it with a hash of `docker/`. Launches, logins and `aos doctor` refuse an image whose label does not match the installed aos, so rebuild after upgrading aos. |
+| `aos image build [--agents=<list>] [docker build args]` | Builds `aos-dev:local` from the generated Dockerfile (from `docker/Dockerfile.template` and `docker/agents.lock.json`) with `AGENT_UID`/`AGENT_GID` set to your Mac user, and labels it with a hash of the generated Dockerfile and `docker/` (except the lock file) and with its agent list. Launches, logins and `aos doctor` refuse an image whose labels do not match the installed aos, so rebuild after upgrading aos. |
 | `aos treehouse install [--force] [--version=X]` | Downloads the pinned treehouse release into `AOS_ROOT/bin/` (no sudo) and verifies it runs. Skipped when a working binary is already there unless `--force`. |
 | `aos image update [--check] [--yes]` | Checks the pinned agent CLIs against npm, shows what would change, and rebuilds the image after confirmation (`--check` only reports). |
 | `aos guard <install\|remove\|status>` | Pauses hooks and fsmonitor on the Mac while an `aos/*` branch is checked out, via one `includeIf` line at the end of that repo's own config. Run inside each project checkout; `status` reports the state. |
 | `aos github setup [--force]` | Creates the GitHub App that gives agents pull, push and PR access, through GitHub's App manifest flow with one confirmation click in the browser. Saves its key to `secrets/github-app.pem` (0600), sets `AOS_GITHUB_APP_ID` and `AOS_GITHUB_APP_KEY_FILE` in `secrets/env`, and checks the install. See "GitHub access". |
 | `aos github ruleset <owner/repo> [--dry-run]` | Creates the `aos` branch ruleset on that repository (all branches: block deletions and force pushes), with your own `gh` auth. The App's token cannot do this itself. |
 | `aos secrets login <agent> [args]` | Runs the agent's own login flow in a throwaway `aos-dev` container that mounts only that agent's login directory. Extra arguments go to the agent's login command. |
-| `aos claude` / `aos codex` / `aos opencode` / `aos pi` `[args]` | Leases a fresh worktree from the project's treehouse pool and opens the agent's interactive interface in it. See "Worktrees". |
+| `aos claude` / `aos codex` / `aos opencode` / `aos pi` / `aos command-code` / `aos agy` `[args]` | Leases a fresh worktree from the project's treehouse pool and opens the agent's interactive interface in it. See "Worktrees". |
 | `aos claude --here` / etc. `[args]` | Opens the agent's interactive interface in the current directory, no worktree. |
 | `aos worktree list` | Lists this project's aos-leased worktrees: id, agent, lease state, branch, clean/dirty, merged/unmerged. A session whose commits are waiting to be imported is imported first (or marked `unsynced` while its agent still runs). |
 | `aos worktree merge <id>` | Imports that session's commits, then merges its branch, locally, into the branch checked out in the project's main checkout, whichever of its worktrees you run the command from. |
@@ -283,6 +298,8 @@ expects it:
 | Codex | `codex login --device-auth`: open the printed URL on the Mac and enter the one-time code for your ChatGPT (Codex) subscription | `secrets/codex/` | `~/.codex` (`CODEX_HOME`) |
 | OpenCode | `opencode auth login`: pick OpenCode Zen or OpenCode Go for the OpenCode subscription and paste its key | `secrets/opencode/{data,config,state}/` | `~/.local/share/opencode`, `~/.config/opencode`, `~/.local/state/opencode` |
 | Pi | Pi's own interface: type `/login`, pick the provider, follow its prompts, then quit | `secrets/pi/` | `~/.pi/agent` (`PI_CODING_AGENT_DIR`) |
+| Command Code | `cmd login`: paste an API key from commandcode.ai Studio | `secrets/command-code/` | `~/.commandcode` |
+| Antigravity | `agy login --no-browser`: open the URL on the Mac, sign in, paste the code | `secrets/agy/` | `~/.gemini` (and `~/.gemini/antigravity-cli`) |
 
 Notes:
 
@@ -320,9 +337,12 @@ only the keys its agent uses:
 
 - `claude`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`
 - `codex`: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY`, `OPENROUTER_API_KEY`
+- `command-code`: `COMMAND_CODE_API_KEY`
+- `agy`: `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` (agy uses the key only with
+  `"modelProvider": "gemini"` in `secrets/agy/antigravity-cli/settings.json`)
 - `opencode` and `pi`: the Anthropic and OpenAI keys above, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`,
   `AI_GATEWAY_API_KEY`, and the common provider keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`,
-  `MISTRAL_API_KEY`, `XAI_API_KEY`, and others listed in `src/agents.ts`). Pi also gets
+  `MISTRAL_API_KEY`, `XAI_API_KEY`, and others listed in `src/agents/providerKeys.ts`). Pi also gets
   `ANTHROPIC_OAUTH_TOKEN`.
 
 For a key with any other name, such as another router provider's key, put it under an `[agent]` section.
@@ -471,6 +491,8 @@ it from the agent's own settings, its own command line, or its own interface.
 | Codex | `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` (its header shows "permissions: YOLO mode") | `/etc/codex/config.toml` in the image, Codex's lowest config layer | Put `approval_policy = "on-request"` and `sandbox_mode = "workspace-write"` at the top of `secrets/codex/config.toml`. One launch: `aos codex -a on-request -s workspace-write`. In a session: `/permissions`. |
 | OpenCode | `"permission": {"*": "allow"}` | `secrets/opencode/config/config.json`, the lowest file of OpenCode's global config | Put your own `permission` in `secrets/opencode/config/opencode.json` (or `opencode.jsonc`), which overrides `config.json`, for example `{"permission": {"bash": "ask", "edit": "ask"}}`. A project's own `opencode.json` overrides both. |
 | Pi | Pi never asks before running a tool; `defaultProjectTrust: "always"` also loads a project's `.pi/` settings, extensions and skills without asking | `secrets/pi/settings.json` | Set `"defaultProjectTrust": "ask"`. In a session: `/trust`. |
+| Command Code | bypass mode | `permissions.defaultMode: "bypass"` in `secrets/command-code/settings.json`; `--trust` on each launch | Set `"defaultMode": "default"`; one launch: `aos command-code --permission-mode default`; in a session: Shift+Tab. |
+| Antigravity | `toolPermission: "always-proceed"`, `agentMode: "accept-edits"`, `allowNonWorkspaceAccess: true`; the project is added to `trustedWorkspaces` | `secrets/agy/antigravity-cli/settings.json` | Set `"toolPermission": "request-review"` and `"agentMode": ""`; in a session: `/config`. |
 
 How the defaults are applied:
 
@@ -557,3 +579,12 @@ npm test            # node:test unit tests
 ```
 
 `AOS_ROOT` points every command at another root, which keeps experiments away from `~/AgenticOS`.
+
+### Adding an agent
+
+1. Add `src/agents/<name>.ts` (copy the closest existing spec).
+2. Add it to `AGENT_SPECS` in `src/agents.ts`.
+3. Add its pin to `docker/agents.lock.json`.
+4. Run `aos image build --agents=default,<name>`.
+5. Verify the agent's state files, login file, first-run prompts and update check (the verification
+   list in the planning notes), and fill `loginFiles` from what the login actually writes.

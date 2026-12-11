@@ -17,7 +17,8 @@ import {
   writeEnvFile,
 } from "./container.ts";
 import { applyDefaults } from "./defaults.ts";
-import { assertImageMatchesHost, hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
+import { hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
+import { assertImageReady } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { gitOrEmpty, safeDirectoryEnv } from "./git.ts";
@@ -80,7 +81,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
   assertCommittedGitRepo(project);
   assertInitialised(paths);
   const ids = hostIds();
-  const image = assertImageMatchesHost(ids);
+  const image = assertImageReady(ids, spec);
   const toolchain = image.Labels?.["aos.npm-toolchain"];
   if (!toolchain || !/^linux-(?:amd64|arm64)-bookworm-node\d+\.\d+\.\d+$/.test(toolchain)) {
     throw new AosError(`Image ${IMAGE} has no valid aos.npm-toolchain label. Run "aos image build" again.`);
@@ -146,7 +147,7 @@ export async function launchAgent(spec: AgentSpec, rawArgs: readonly string[], o
     // The session's git directory has a `host` remote for the repository's own branches; fetching it gives the
     // agent the Mac's local and unpushed branches as host/<branch> before it starts.
     const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
-    const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, agentArgs);
+    const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, [...spec.launchArgs, ...agentArgs]);
 
     mkdirSync(paths.run, { recursive: true });
     // Private to the Mac user and never mounted whole: only its launch-scoped subdirectories reach the container.

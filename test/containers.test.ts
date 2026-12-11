@@ -25,7 +25,8 @@ import {
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { contextHash, dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { imageLabels } from "../src/image.ts";
 import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
 import { AGENT_SPECS } from "../src/agents.ts";
 import { aosPaths } from "../src/paths.ts";
@@ -781,7 +782,7 @@ describe("login proxy forwarding", () => {
     process.env.FAKE_DOCKER_RECORD_ENV = "1";
     process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
       User: `${hostIds().uid}:${hostIds().gid}`,
-      Labels: { "aos.context-hash": contextHash() },
+      Labels: imageLabels(["claude"]),
     });
     const spec = AGENT_SPECS.find((s) => s.name === "claude");
     assert.ok(spec);
@@ -801,7 +802,7 @@ describe("login proxy forwarding", () => {
     writeFileSync(paths.secretsEnv, "[claude]\nHTTP_PROXY=http://proxy.example:8080\n", { mode: 0o600 });
     process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
       User: `${hostIds().uid}:${hostIds().gid}`,
-      Labels: { "aos.context-hash": contextHash() },
+      Labels: imageLabels(["claude"]),
     });
     const spec = AGENT_SPECS.find((s) => s.name === "claude");
     assert.ok(spec);

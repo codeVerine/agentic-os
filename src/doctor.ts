@@ -1,8 +1,8 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { AGENT_SPECS } from "./agents.ts";
+import { AGENT_NAMES, AGENT_SPECS } from "./agents.ts";
 import {
-  contextHash,
+  AGENTS_LABEL,
   dockerEndpoint,
   dockerServerVersion,
   hostIds,
@@ -10,9 +10,11 @@ import {
   imageConfig,
   imageProblem,
   leftoverContainers,
+  parseAgentsLabel,
   removeContainers,
   runningLaunchContainers,
 } from "./docker.ts";
+import { addAgentCommand, expectedImageHash } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { githubSetup } from "./github.ts";
 import type { AosPaths } from "./paths.ts";
@@ -26,9 +28,10 @@ const MARK: Record<Level, string> = { ok: "✓", warn: "!", fail: "✗" };
 
 export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean } = {}): number {
   let failed = false;
+  const width = Math.max(10, ...AGENT_NAMES.map((name) => name.length));
   const report = (level: Level, label: string, detail: string): void => {
     if (level === "fail") failed = true;
-    console.log(`${MARK[level]} ${label.padEnd(10)} ${detail}`);
+    console.log(`${MARK[level]} ${label.padEnd(width)} ${detail}`);
   };
 
   const rootOk = existsSync(paths.secrets);
@@ -74,10 +77,18 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
     docker.version ? `server ${docker.version} via ${endpoint}` : `unreachable via ${endpoint}: ${docker.error}`,
   );
 
+  let imageAgents: readonly string[] | undefined;
   if (docker.version) {
     const config = imageConfig();
-    const problem = imageProblem(config, hostIds(), contextHash());
-    report(problem ? "fail" : "ok", "image", problem ?? `${IMAGE} (user ${config?.User})`);
+    let problem: string | undefined;
+    try {
+      problem = imageProblem(config, hostIds(), expectedImageHash);
+    } catch (error) {
+      if (!(error instanceof AosError)) throw error;
+      problem = error.message;
+    }
+    if (!problem) imageAgents = parseAgentsLabel(config?.Labels?.[AGENTS_LABEL]);
+    report(problem ? "fail" : "ok", "image", problem ?? `${IMAGE} (user ${config?.User}; agents ${(imageAgents ?? []).join(", ")})`);
 
     const running = runningLaunchContainers();
     if (running.length > 0) {
@@ -127,6 +138,10 @@ export function runDoctor(paths: AosPaths, options: { readonly clean?: boolean }
 
   for (const spec of AGENT_SPECS) {
     const { name } = spec;
+    if (imageAgents && !imageAgents.includes(name)) {
+      report("ok", name, `not in the image; add it with "${addAgentCommand(imageAgents, name)}"`);
+      continue;
+    }
     const agentDir = join(paths.secrets, name);
     const loggedIn = missingLoginFiles(spec, agentDir).length === 0;
     const keys = Object.keys(selectAgentEnv(spec, secrets));

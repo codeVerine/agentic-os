@@ -27,8 +27,8 @@ export const EMPTY_SECRETS: SecretsEnv = { shared: new Map(), perAgent: new Map(
 export const ENV_TEMPLATE = `# aos secrets: KEY=VALUE lines, one per line. Keep this file mode 0600.
 #
 # Top-level keys are passed only to the agents that use them (see README).
-# Keys under an [agent] section ([claude], [codex], [opencode], [pi]) are
-# passed only to that agent, whatever their name.
+# Keys under an [agent] section, named like the agent in "aos <agent>"
+# (for example [pi]), are passed only to that agent, whatever their name.
 #
 # OPENROUTER_API_KEY=
 #

@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentSpec } from "./agents.ts";
 import { hardeningArgs, mountSpec, newLaunchId, PROXY_ENV_NAMES, SESSION_ENV_FILE, SESSION_ENV_MOUNT, writeEnvFile } from "./container.ts";
-import { assertImageMatchesHost, dockerSelectionArgs, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
+import { dockerSelectionArgs, hostIds, IMAGE, LAUNCH_LABEL, SANDBOX_HOME } from "./docker.ts";
+import { assertImageReady } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { sandboxTuning } from "./hardening.ts";
@@ -27,7 +28,7 @@ export const LOGIN_LOADER_SCRIPT = `while IFS= read -r line; do case "$line" in 
 export function loginAgent(spec: AgentSpec, loginArgs: readonly string[], paths: AosPaths, hostEnv: NodeJS.ProcessEnv): number {
   assertInitialised(paths);
   const ids = hostIds();
-  assertImageMatchesHost(ids);
+  assertImageReady(ids, spec);
   const agentDir = ensureAgentStateDirs(paths.secrets, spec);
 
   // Only the agent's configured proxy variables join the login environment (never its API keys):

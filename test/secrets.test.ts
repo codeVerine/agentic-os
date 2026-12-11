@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { AGENTS } from "../src/agents.ts";
+import { agentSpec } from "../src/agents.ts";
 import {
   ENV_TEMPLATE,
   ensureAgentStateDirs,
@@ -107,17 +107,17 @@ describe("secrets files", () => {
   });
 
   test("agent state directories are created private, including subdirectories", () => {
-    const agentDir = ensureAgentStateDirs(dir, AGENTS.opencode);
+    const agentDir = ensureAgentStateDirs(dir, agentSpec("opencode"));
     assert.equal(fileMode(agentDir), 0o700);
     for (const sub of ["data", "config", "state"]) assert.equal(fileMode(join(agentDir, sub)), 0o700);
   });
 
   test("a login file only counts once it holds credentials", () => {
-    const agentDir = ensureAgentStateDirs(dir, AGENTS.pi);
-    assert.deepEqual(missingLoginFiles(AGENTS.pi, agentDir), ["auth.json"]);
+    const agentDir = ensureAgentStateDirs(dir, agentSpec("pi"));
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), ["auth.json"]);
     writeFileSync(join(agentDir, "auth.json"), "{}");
-    assert.deepEqual(missingLoginFiles(AGENTS.pi, agentDir), ["auth.json"]);
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), ["auth.json"]);
     writeFileSync(join(agentDir, "auth.json"), `{"openrouter":{"type":"api_key"}}`);
-    assert.deepEqual(missingLoginFiles(AGENTS.pi, agentDir), []);
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), []);
   });
 });
