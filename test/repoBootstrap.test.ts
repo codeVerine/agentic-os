@@ -433,41 +433,57 @@ describe("review-3 regressions", () => {
     assert.equal(existsSync(join(launchDir, ".git")), false);
   });
 
-  test("M2a: a UTF-16LE private key is left out by its converted content", () => {
+  test("M2a: a UTF-16LE private key fails closed on its actual staged blob", () => {
     const dir = folder("major2a");
     writeFileSync(join(dir, ".gitattributes"), "*.txt working-tree-encoding=UTF-16LE\n");
     writeFileSync(join(dir, "key.txt"), Buffer.from("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", "utf16le"));
     writeFileSync(join(dir, "a.txt"), "a\n");
-    const plan = planFirstCommit(dir, settings);
-    assert.equal(plan.leftOut.find((entry) => entry.path === "key.txt")?.reason, "private-key");
-    makeFirstCommit(plan);
-    const tree = gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n");
-    assert.equal(tree.includes("key.txt"), false);
-    assert.ok(tree.includes("a.txt"));
+    assert.throws(() => planFirstCommit(dir, settings), /contains a private key after git applies its encoding conversion/);
+    assert.equal(existsSync(join(dir, ".git")), false);
   });
 
-  test("M2b: a file expanding past 50 MiB when converted is left out large", () => {
+  test("M2b: a file expanding past 50 MiB when converted fails closed on its actual staged blob", () => {
     const dir = folder("major2b");
     writeFileSync(join(dir, ".gitattributes"), "*.dat working-tree-encoding=ISO-8859-1\n");
     writeFileSync(join(dir, "big.dat"), Buffer.alloc(30 * 1024 * 1024, 0xe9));
     writeFileSync(join(dir, "a.txt"), "a\n");
-    const plan = planFirstCommit(dir, settings);
-    const left = plan.leftOut.find((entry) => entry.path === "big.dat");
-    assert.equal(left?.reason, "large");
-    assert.ok((left?.size ?? 0) > 50 * 1024 * 1024);
-    makeFirstCommit(plan);
-    assert.equal(gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n").includes("big.dat"), false);
+    assert.throws(() => planFirstCommit(dir, settings), /becomes a .* MiB blob after git applies its encoding conversion/);
+    assert.equal(existsSync(join(dir, ".git")), false);
   });
 
-  test("M3: .credentials.json is left out and absent from the first commit", () => {
+  test("M2c: a decoder-mismatched expansion (Shift_JIS) fails closed on the actual blob size", () => {
+    const dir = folder("major2c");
+    writeFileSync(join(dir, ".gitattributes"), "*.dat working-tree-encoding=Shift_JIS\n");
+    writeFileSync(join(dir, "big.dat"), Buffer.alloc(20 * 1024 * 1024, 0x7e));
+    writeFileSync(join(dir, "a.txt"), "a\n");
+    assert.throws(() => planFirstCommit(dir, settings), /becomes a .* MiB blob after git applies its encoding conversion/);
+    assert.equal(existsSync(join(dir, ".git")), false);
+  });
+
+  test("M2d: a Git-supported encoding Node cannot decode (UTF-32LE) commits by its actual blob", () => {
+    const dir = folder("major2d");
+    writeFileSync(join(dir, ".gitattributes"), "*.txt working-tree-encoding=UTF-32LE\n");
+    const utf32 = Buffer.alloc("hello\n".length * 4);
+    for (let i = 0; i < "hello\n".length; i++) utf32.writeUInt32LE("hello\n".codePointAt(i) ?? 0, i * 4);
+    writeFileSync(join(dir, "u.txt"), utf32);
+    makeFirstCommit(planFirstCommit(dir, settings));
+    assert.equal(gitOut(dir, "cat-file", "-p", "HEAD:u.txt"), "hello\n");
+  });
+
+  test("M3: .credentials.json and .htpasswd are both left out and absent from the first commit", () => {
     assert.equal(secretName(".credentials.json"), true);
+    assert.equal(secretName(".htpasswd"), true);
     const dir = folder("major3");
     writeFileSync(join(dir, ".credentials.json"), "{\"tok\":\"x\"}\n");
+    writeFileSync(join(dir, ".htpasswd"), "user:$apr1$hash\n");
     writeFileSync(join(dir, "a.txt"), "a\n");
     const plan = planFirstCommit(dir, settings);
     assert.equal(plan.leftOut.find((entry) => entry.path === ".credentials.json")?.reason, "secret-name");
+    assert.equal(plan.leftOut.find((entry) => entry.path === ".htpasswd")?.reason, "secret-name");
     makeFirstCommit(plan);
-    assert.equal(gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n").includes(".credentials.json"), false);
+    const tree = gitOut(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n");
+    assert.equal(tree.includes(".credentials.json"), false);
+    assert.equal(tree.includes(".htpasswd"), false);
   });
 
   test("M4: an invalid local .git does not fall back to a committed parent", () => {
@@ -501,6 +517,13 @@ describe("review-3 regressions", () => {
     } finally {
       process.env.GIT_CONFIG_GLOBAL = previous;
     }
+  });
+
+  test("minor6b: long paths are attributed in byte-bounded batches", () => {
+    const dir = folder("minor6b");
+    for (let i = 0; i < 4000; i++) writeFileSync(join(dir, `f${i}-${"a".repeat(130)}.txt`), "x");
+    const plan = planFirstCommit(dir, settings);
+    assert.equal(plan.include.length, 4000);
   });
 
   test("minor6: 30000 paths are attributed in batches under the listing bound", () => {

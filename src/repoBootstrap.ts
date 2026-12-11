@@ -1,7 +1,6 @@
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
-import { TextDecoder } from "node:util";
 import { AosError } from "./errors.ts";
 import { spawnGit } from "./git.ts";
 import { assertProjectOutsideHome, canonicalPath, type AosPaths } from "./paths.ts";
@@ -10,7 +9,7 @@ export const LARGE_FILE_BYTES = 50 * 1024 * 1024;
 const KEY_SCAN_BYTES = 1024 * 1024;
 const LIST_MAX_BYTES = 64 * 1024 * 1024;
 const PRIVATE_KEY = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/;
-const SECRET_NAMES = new Set([".pypirc", ".netrc", ".git-credentials", ".credentials.json", "credentials.json", "auth.json",
+const SECRET_NAMES = new Set([".pypirc", ".netrc", ".git-credentials", ".credentials.json", ".htpasswd", "credentials.json", "auth.json",
   "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]);
 const SECRET_SUFFIXES = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".kdbx", ".tfstate", ".tfstate.backup"];
 export const DEFAULT_EXCLUDES = [".DS_Store", ".env", ".env.local", ".env.*.local", "node_modules/"];
@@ -105,11 +104,7 @@ function readUserGitSettings(dir: string): UserGitSettings {
 
 export function inspectRepoState(cwd: string): RepoState {
   let dir: string;
-  try {
-    dir = realpathSync(cwd);
-  } catch {
-    throw new AosError(`Current directory ${cwd} does not exist.`);
-  }
+  try { dir = realpathSync(cwd); } catch { throw new AosError(`Current directory ${cwd} does not exist.`); }
   if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false }) !== undefined) {
     // Accept HEAD only when discovery actually used this local .git; an invalid local entry
     // (for example an empty folder) must not fall back to a committed parent repository.
@@ -156,11 +151,13 @@ export function excludeLine(path: string): string {
   return "/" + path.replace(/[\\*?[!#]/g, "\\$&").replace(/ $/, "\\ ");
 }
 
-/** Attribute values for paths, in bounded batches so output stays well under spawnSync's buffer. */
+/** Attribute values for paths, in batches bounded by count and bytes so output stays under spawnSync's buffer. */
 function checkAttrs(dir: string, settings: UserGitSettings, probe: string, paths: readonly string[]): Map<string, Map<string, string>> {
   const found = new Map<string, Map<string, string>>();
-  for (let start = 0; start < paths.length; start += 4000) {
-    const batch = paths.slice(start, start + 4000);
+  let batch: string[] = [];
+  let batchBytes = 0;
+  const flush = (): void => {
+    if (batch.length === 0) return;
     const result = isoGit(dir, settings, ["check-attr", "-z", "--stdin", "filter", "working-tree-encoding"], { gitDir: probe, input: batch.join("\0") + "\0" });
     if (result.error !== undefined || result.status !== 0) throw new AosError(`git check-attr failed in ${dir}: ${(result.stderr || result.error?.message || "").trim()}`);
     const tokens = (result.stdout ?? "").split("\0");
@@ -172,7 +169,16 @@ function checkAttrs(dir: string, settings: UserGitSettings, probe: string, paths
       if (entry === undefined) { entry = new Map(); found.set(path, entry); }
       entry.set(attr, value);
     }
+    batch = [];
+    batchBytes = 0;
+  };
+  for (const path of paths) {
+    const bytes = Buffer.byteLength(path, "utf8") + 1;
+    if (batch.length > 0 && (batch.length >= 4000 || batchBytes + bytes > 256 * 1024)) flush();
+    batch.push(path);
+    batchBytes += bytes;
   }
+  flush();
   return found;
 }
 
@@ -184,9 +190,7 @@ export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCo
     mkdirSync(join(probe, "info"));
     writeFileSync(join(probe, "info", "exclude"), DEFAULT_EXCLUDES.join("\n") + "\n");
     const list = isoGit(dir, settings, ["ls-files", "-z", "--others", "--exclude-standard"], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
-    if ((list.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") {
-      throw new AosError(`${dir} has too many files for aos to list (more than 64 MiB of file names). Make the first commit yourself, then run the command again.`);
-    }
+    if ((list.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") throw new AosError(`${dir} has too many files for aos to list (more than 64 MiB of file names). Make the first commit yourself, then run the command again.`);
     if (list.error !== undefined || list.status !== 0) {
       throw new AosError(`git ls-files failed in ${dir}: ${(list.stderr || list.error?.message || "").trim()}`);
     }
@@ -203,17 +207,9 @@ export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCo
       if (st === undefined) { leftOut.push({ path, reason: "unreadable" }); continue; }
       if (st.isFile() && st.size > LARGE_FILE_BYTES) { leftOut.push({ path, reason: "large", size: st.size }); continue; }
       if (st.isFile()) {
-        const encoding = attrsByPath.get(path)?.get("working-tree-encoding");
-        if (encoding !== undefined) {
-          // git add stores the converted (UTF-8) bytes, so the checks run on those bytes.
-          let decoded: string;
-          try { decoded = new TextDecoder(encoding).decode(readFileSync(full)); } catch { leftOut.push({ path, reason: "unreadable" }); continue; }
-          const convertedSize = Buffer.byteLength(decoded, "utf8");
-          if (convertedSize > LARGE_FILE_BYTES) { leftOut.push({ path, reason: "large", size: convertedSize }); continue; }
-          if (PRIVATE_KEY.test(decoded)) { leftOut.push({ path, reason: "private-key" }); continue; }
-          include.push(path); includeBytes += convertedSize; continue;
-        }
-        if (st.size <= KEY_SCAN_BYTES) {
+        // Encoded files skip the raw scan here; their actual staged blobs are checked below.
+        const encoded = attrsByPath.get(path)?.has("working-tree-encoding") === true;
+        if (!encoded && st.size <= KEY_SCAN_BYTES) {
           let text: string;
           try { text = readFileSync(full, "latin1"); } catch { leftOut.push({ path, reason: "unreadable" }); continue; }
           if (PRIVATE_KEY.test(text)) { leftOut.push({ path, reason: "private-key" }); continue; }
@@ -227,6 +223,21 @@ export function planFirstCommit(dir: string, settings: UserGitSettings): FirstCo
     const filtered = include.filter((path) => attrsByPath.get(path)?.has("filter"));
     if (filtered.length > 0) {
       throw new AosError(`Some files in ${dir} use a git filter (for example Git LFS): ${filtered.slice(0, 5).join(", ")}. aos makes the first commit without your git config, so it cannot apply the filter. Make the first commit yourself, then run the command again.`);
+    }
+    // Stage encoded files into the probe and check the exact blobs git would store (size and key scan).
+    const encoded = include.filter((path) => attrsByPath.get(path)?.has("working-tree-encoding"));
+    if (encoded.length > 0) {
+      isoGitOk(dir, settings, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], { gitDir: probe, input: encoded.join("\0") });
+      for (const path of encoded) {
+        const sizeResult = isoGit(dir, settings, ["cat-file", "-s", `:${path}`], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
+        const blobSize = Number.parseInt((sizeResult.stdout ?? "").trim(), 10);
+        if (sizeResult.error !== undefined || sizeResult.status !== 0 || Number.isNaN(blobSize)) throw new AosError(`git cat-file failed in ${dir}: ${(sizeResult.stderr || sizeResult.error?.message || "").trim()}`);
+        if (blobSize > LARGE_FILE_BYTES) throw new AosError(`${path} in ${dir} becomes a ${(blobSize / 1024 / 1024).toFixed(1)} MiB blob after git applies its encoding conversion, over the 50 MiB limit aos commits. aos will not make the first commit here. Make the first commit yourself, then run the command again.`);
+        const content = isoGit(dir, settings, ["cat-file", "blob", `:${path}`], { gitDir: probe, maxBuffer: LIST_MAX_BYTES });
+        if (content.error !== undefined || content.status !== 0) throw new AosError(`git cat-file failed in ${dir}: ${(content.stderr || content.error?.message || "").trim()}`);
+        if (PRIVATE_KEY.test(content.stdout)) throw new AosError(`${path} in ${dir} contains a private key after git applies its encoding conversion, so aos will not make the first commit here. Make the first commit yourself, then run the command again.`);
+        includeBytes += blobSize - (lstatSync(join(dir, path), { throwIfNoEntry: false })?.size ?? blobSize);
+      }
     }
     return { dir, settings, include, includeBytes, leftOut };
   } finally {
@@ -298,9 +309,7 @@ export function describePlan(plan: FirstCommitPlan): string[] {
   if (plan.leftOut.length > 0) {
     lines.push(line("left out", `${plan.leftOut.length} ${plan.leftOut.length === 1 ? "file" : "files"}, also written to .git/info/exclude:`));
     for (const entry of plan.leftOut.slice(0, LEFT_OUT_LIST_LIMIT)) lines.push(`                ${entry.path} (${reasonText(entry)})`);
-    if (plan.leftOut.length > LEFT_OUT_LIST_LIMIT) {
-      lines.push(`                ... and ${plan.leftOut.length - LEFT_OUT_LIST_LIMIT} more (all listed in .git/info/exclude)`);
-    }
+    if (plan.leftOut.length > LEFT_OUT_LIST_LIMIT) lines.push(`                ... and ${plan.leftOut.length - LEFT_OUT_LIST_LIMIT} more (all listed in .git/info/exclude)`);
   }
   if (plan.settings.wantsSigning) lines.push(line("signing", "your git config asks for signed commits; aos makes this first commit unsigned"));
   return lines;
