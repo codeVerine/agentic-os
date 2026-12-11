@@ -1,9 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { constants as signalConstants } from "node:os";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AosError } from "./errors.ts";
 import { acquireSyncFileLock } from "./fsutil.ts";
@@ -151,58 +151,21 @@ export function imagePresent(id: string): boolean {
   return result.ok && result.stdout.trim() === id;
 }
 
-/**
- * The one lock serializing every writer of the local image tag on this host, in the temp dir:
- * one stable key for the fixed tag, so every checkout, context name, and connection form for the
- * same daemon (or another daemon publishing the same tag and pins) serializes on the same lock.
- */
-export function imageBuildLockPath(): string {
-  const key = createHash("sha256").update(`aos-image-build|${IMAGE}`).digest("hex").slice(0, 16);
-  return join(tmpdir(), `aos-image-build-${key}.lock`);
-}
-
-/**
- * Canonical host identity of the pinned Docker daemon, from `dockerEndpointId`: the socket/URL
- * inside `context <name> (<host>)` or after `DOCKER_HOST=`, so different names or forms for the
- * same daemon agree. Undefined endpoint (unestablished) is its own key.
- */
-export function daemonHostKey(): string {
-  const id = dockerEndpointId();
-  if (!id) return "default";
-  if (id.startsWith("DOCKER_HOST=")) return id.slice("DOCKER_HOST=".length);
-  const match = id.match(/\((.*)\)$/);
-  return match ? match[1]! : id;
-}
-
-export type ImageLookup =
-  | { readonly status: "ok"; readonly id: string; readonly config: ImageConfig }
-  | { readonly status: "missing" }
-  | { readonly status: "unavailable" };
-
-/** Inspects an image, distinguishing absent from a daemon that could not be asked. */
-export function lookupImage(image: string = IMAGE): ImageLookup {
-  const result = dockerSync(["image", "inspect", image, "--format", "{{json .}}"]);
-  if (!result.ok) return /No such (image|object)/.test(result.stderr) ? { status: "missing" } : { status: "unavailable" };
-  try {
-    const parsed = JSON.parse(result.stdout) as { Id?: unknown; Config?: ImageConfig };
-    return typeof parsed.Id === "string" && parsed.Id !== ""
-      ? { status: "ok", id: parsed.Id, config: parsed.Config ?? {} }
-      : { status: "unavailable" };
-  } catch {
-    return { status: "unavailable" };
-  }
-}
-
 let imageBuildLockRelease: (() => void) | undefined;
 let imageBuildLockDepth = 0;
 
-/** Acquires the image-build lock (reentrant within this process, so an update can build inside it). */
-export function acquireImageBuildLock(timeoutMs: number = 30 * 60_000): void {
+/**
+ * Acquires the writer lock at `lockPath` (one fixed file under the AOS root's run state, supplied
+ * by the caller), reentrant within this process. Serializes every aos writer of the image tag and
+ * pins file on this host, whatever checkout, context, TMPDIR, or daemon a process uses.
+ */
+export function acquireImageBuildLock(lockPath: string, timeoutMs: number = 30 * 60_000): void {
   if (imageBuildLockDepth > 0) {
     imageBuildLockDepth++;
     return;
   }
-  imageBuildLockRelease = acquireSyncFileLock(imageBuildLockPath(), timeoutMs);
+  mkdirSync(dirname(lockPath), { recursive: true });
+  imageBuildLockRelease = acquireSyncFileLock(lockPath, timeoutMs);
   imageBuildLockDepth = 1;
 }
 
@@ -257,14 +220,14 @@ export function imageProblem(
     return `Image ${image} has agents this aos does not know (${agents.join(", ")}). Run "aos image build" again.`;
   }
   if (config.Labels?.[CONTEXT_HASH_LABEL] !== expected) {
-    return `Image ${image} was built from a different version of aos's docker/ directory. Run "aos image build" again.`;
+    return `Image ${image} was built from a different version of aos's docker/ directory. Run "aos image update" or "aos image build" again.`;
   }
   return undefined;
 }
 
 /**
  * Runs docker build with the generated Dockerfile on stdin, tagging `tag`, in its own process
- * group. A SIGINT/SIGTERM handled here (default death swallowed) is recorded, forwarded to the
+ * group. A SIGINT/SIGTERM/SIGHUP handled here (default death swallowed) is recorded, forwarded to the
  * whole build process group (the Docker CLI and its Buildx/plugin children, which a PID-only
  * signal may never reach), escalated to SIGKILL after a bounded grace period, and always resolves
  * 128+signal — even if the child then exits 0 — so a cancelled build is never published and the
@@ -317,9 +280,11 @@ export async function buildImage(
     };
     process.on("SIGINT", forward);
     process.on("SIGTERM", forward);
+    process.on("SIGHUP", forward);
     const cleanup = (): void => {
       process.off("SIGINT", forward);
       process.off("SIGTERM", forward);
+      process.off("SIGHUP", forward);
       if (killTimer) clearTimeout(killTimer);
     };
     child.stdin.on("error", () => {

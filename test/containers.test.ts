@@ -25,14 +25,14 @@ import {
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { AGENTS_LABEL as AGENTS_LBL, CONTEXT_HASH_LABEL as HASH_LBL, daemonHostKey, dockerSync, DOCKER_CONTEXT_DIR, imageInspection, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { dockerSync, DOCKER_CONTEXT_DIR, imageInspection, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
 import { imageLabels } from "../src/image.ts";
 import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, type AgentPin } from "../src/agents.ts";
 import { runDoctor } from "../src/doctor.ts";
 import { assertImageReady, buildAgentImage } from "../src/image.ts";
 import { AGENT_PINS_FILE } from "../src/docker.ts";
-import { readAgentPins, serializePins, writeAgentPins } from "../src/imageUpdate.ts";
+import { readAgentPins } from "../src/imageUpdate.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
 import { initCommittedRepo } from "./helpers.ts";
@@ -81,7 +81,7 @@ writeFileSync(
     "  process.exit(0);",
     "}",
     "if (cmd === 'image' && argv[1] === 'rm') { if (stateDir) { const images = loadImages(); delete images.tags[argv[2]]; saveImages(images); } process.exit(0); }",
-    "if (cmd === 'tag') { const images = loadImages(); const e = entryFor(argv[1], images); if (!e) process.exit(1); images.tags[argv[2]] = e; saveImages(images); process.exit(0); }",
+    "if (cmd === 'tag') { if (process.env.FAKE_DOCKER_TAG_FAIL) { process.stderr.write('Error: tag failed\\n'); process.exit(1); } const images = loadImages(); const e = entryFor(argv[1], images); if (!e) process.exit(1); images.tags[argv[2]] = e; saveImages(images); process.exit(0); }",
     "if (cmd === 'build') {",
     "  const chunks = []; for await (const chunk of process.stdin) chunks.push(chunk); const dockerfile = Buffer.concat(chunks).toString('utf8');",
     "  const labels = {}; let tag = '';",
@@ -132,6 +132,7 @@ beforeEach(() => {
   delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
   delete process.env.FAKE_DOCKER_IMAGE_USER;
   delete process.env.FAKE_DOCKER_INSPECT_FAIL;
+  delete process.env.FAKE_DOCKER_TAG_FAIL;
 });
 
 describe("removeLaunchContainers", () => {
@@ -927,6 +928,7 @@ describe("image transactions", () => {
     process.env.FAKE_DOCKER_IMAGE_USER = `${hostIds().uid}:${hostIds().gid}`;
     return dir;
   };
+  const lockFor = (name: string): string => join(base, `${name}-lock`, "image-build.lock");
   const waitFor = async (path: string): Promise<void> => {
     for (let i = 0; i < 200 && !existsSync(path); i++) await new Promise((r) => setTimeout(r, 25));
     assert.ok(existsSync(path), `timed out waiting for ${path}`);
@@ -936,12 +938,13 @@ describe("image transactions", () => {
     const state = fakeState("txn-state");
     const dockerDir = copyDockerDir("txn-docker");
     const oldVersion = readAgentPins(dockerDir).get("claude")!.version;
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const lockPath = lockFor("txn");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
     const seedId = imageInspection()!.id;
     assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes(`@anthropic-ai/claude-code@${oldVersion}`));
 
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 0);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), 0);
 
     const built = readFileSync(join(state, "last-dockerfile"), "utf8");
     assert.ok(built.includes("@anthropic-ai/claude-code@9.9.9"), "candidate built from the new pins");
@@ -950,33 +953,33 @@ describe("image transactions", () => {
     const ready = assertImageReady(hostIds(), agentSpec("claude"), dockerDir);
     assert.equal(ready.id, imageInspection()!.id);
     assert.notEqual(ready.id, seedId);
-    assert.equal(existsSync(join(dockerDir, ".agents.lock.aos-journal")), false);
   });
 
   test("a failed build publishes neither the new pins nor a new image", async () => {
     const state = fakeState("txn-fail-state");
     const dockerDir = copyDockerDir("txn-fail-docker");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const lockPath = lockFor("txn-fail");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
     const seedId = imageInspection()!.id;
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
     process.env.FAKE_DOCKER_BUILD_FAIL = "1";
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 1);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), 1);
     delete process.env.FAKE_DOCKER_BUILD_FAIL;
     assert.notEqual(readAgentPins(dockerDir).get("claude")!.version, "9.9.9");
     assert.equal(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
-    assert.equal(existsSync(join(dockerDir, ".agents.lock.aos-journal")), false);
     assert.ok(state);
   });
 
   test("a lock file edited during the build is kept and nothing is published", async () => {
     const state = fakeState("txn-edit-state");
     const dockerDir = copyDockerDir("txn-edit-docker");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const lockPath = lockFor("txn-edit");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
     const seedId = imageInspection()!.id;
     rmSync(join(state, "build-started"), { force: true });
     process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
     const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
-    const pending = buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates });
+    const pending = buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates });
     await waitFor(join(state, "build-started"));
     const edited = JSON.stringify({ claude: { version: "8.8.8" } }, null, 2) + "\n";
     writeFileSync(join(dockerDir, AGENT_PINS_FILE), edited);
@@ -991,7 +994,7 @@ describe("image transactions", () => {
     const dockerDir = copyDockerDir("txn-refuse-docker");
     const before = readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8");
     await assert.rejects(
-      buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: new Map([["claude", { version: "1.0.0 && x" }]]) }),
+      buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath: lockFor("txn-refuse"), pinUpdates: new Map([["claude", { version: "1.0.0 && x" }]]) }),
       /Refusing to pin claude/,
     );
     assert.equal(readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"), before);
@@ -1007,112 +1010,44 @@ describe("image transactions", () => {
     const script = [
       `import { buildAgentImage } from ${JSON.stringify(imageUrl)};`,
       `import { hostIds } from ${JSON.stringify(dockerUrl)};`,
-      `await buildAgentImage(hostIds(), "default,agy", [], { dockerDir: process.env.AOS_TEST_DOCKER_DIR });`,
+      `await buildAgentImage(hostIds(), "default,agy", [], { dockerDir: process.env.AOS_TEST_DOCKER_DIR, lockPath: process.env.AOS_TEST_LOCK_PATH });`,
     ].join("\n");
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      env: { ...process.env, AOS_TEST_DOCKER_DIR: dockerDir },
+      env: { ...process.env, AOS_TEST_DOCKER_DIR: dockerDir, AOS_TEST_LOCK_PATH: lockFor("txn-queue") },
       stdio: "ignore",
     });
     const childExit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
     await waitFor(join(state, "build-started"));
     // Blocks on the image lock until the child publishes its agy image, then resolves its own
     // agent list from that image (taken inside the lock), so agy is retained.
-    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 0);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath: lockFor("txn-queue") }), 0);
     delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
     assert.equal(await childExit, 0);
     assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes("FROM base AS agent-agy"));
     assert.ok(assertImageReady(hostIds(), agentSpec("agy"), dockerDir).id);
   });
 
-  test("recovery rolls a retagged-but-unpublished update back, preserving the journal on inspect failure", async () => {
-    const state = fakeState("recover-state");
-    const dockerDir = copyDockerDir("recover-docker");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+  test("a crash between publishing pins and retagging is detected at launch with the rerun hint", async () => {
+    const state = fakeState("txn-crash-state");
+    const dockerDir = copyDockerDir("txn-crash-docker");
+    const lockPath = join(base, "txn-crash-lock", "image-build.lock");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir, lockPath }), 0);
     const seedId = imageInspection()!.id;
-    const oldVersion = readAgentPins(dockerDir).get("claude")!.version;
-
-    // Build the candidate content on a copy whose lock already has the new pin, then simulate
-    // the crash window: candidate retagged as current, pins not yet published, journal verified.
-    const candidateDocker = copyDockerDir("recover-candidate-docker");
-    const candPins = new Map(readAgentPins(candidateDocker));
-    candPins.set("claude", { version: "9.9.9" });
-    writeAgentPins(candPins, candidateDocker);
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir: candidateDocker }), 0);
-    const candidateId = imageInspection()!.id;
-    assert.notEqual(candidateId, seedId);
-    assert.ok(dockerSync(["tag", candidateId, "aos-dev:candidate-manual"]).ok);
-    const candidateLabels = imageInspection()!.config.Labels!;
-    const journal = {
-      previous: readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"),
-      next: serializePins(candPins),
-      previousId: seedId,
-      candidateTag: "aos-dev:candidate-manual",
-      daemonHost: daemonHostKey(),
-      hash: candidateLabels[HASH_LBL],
-      agents: candidateLabels[AGENTS_LBL],
-      phase: "verified",
-      candidateId,
-    };
-    const journalPath = join(dockerDir, ".agents.lock.aos-journal");
-    writeFileSync(journalPath, JSON.stringify(journal));
-
-    const captured: string[] = [];
-    const originalError = console.error;
-    console.error = (...args: unknown[]) => captured.push(args.join(" "));
-    try {
-      // Transient inspect failure: journal preserved, tag untouched.
-      process.env.FAKE_DOCKER_INSPECT_FAIL = "1";
-      process.env.FAKE_DOCKER_BUILD_FAIL = "1";
-      assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 1);
-      assert.ok(existsSync(journalPath), "journal preserved on ambiguous inspect failure");
-      delete process.env.FAKE_DOCKER_INSPECT_FAIL;
-      captured.length = 0;
-      // Recovery on the original daemon rolls the tag back to the seed image; the build then fails.
-      assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 1);
-    } finally {
-      console.error = originalError;
-      delete process.env.FAKE_DOCKER_INSPECT_FAIL;
-      delete process.env.FAKE_DOCKER_BUILD_FAIL;
-    }
-    assert.ok(captured.some((line) => line.includes("rolled back")), captured.join(" | "));
-    assert.equal(imageInspection()!.id, seedId);
-    assert.equal(readAgentPins(dockerDir).get("claude")!.version, oldVersion);
-    assert.equal(existsSync(journalPath), false);
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    // Simulate dying after the pin write but before the retag completes.
+    process.env.FAKE_DOCKER_TAG_FAIL = "1";
+    await assert.rejects(buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), /could not tag it as aos-dev:local/);
+    delete process.env.FAKE_DOCKER_TAG_FAIL;
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9", "pins were published");
+    assert.equal(imageInspection()!.id, seedId, "image tag still the old image");
+    assert.throws(
+      () => assertImageReady(hostIds(), agentSpec("claude"), dockerDir),
+      /different version of aos's docker\/ directory\. Run "aos image update" or "aos image build" again/,
+    );
+    // Safe to rerun: the same update now publishes a matching pair that launch accepts.
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, lockPath, pinUpdates: updates }), 0);
+    assert.notEqual(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
     assert.ok(state);
-  });
-
-  test("recovery leaves another daemon's journal untouched", async () => {
-    fakeState("recover-other-state");
-    const dockerDir = copyDockerDir("recover-other-docker");
-    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
-    const seedId = imageInspection()!.id;
-    const journalPath = join(dockerDir, ".agents.lock.aos-journal");
-    const lockText = readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8");
-    const journal = {
-      previous: lockText,
-      next: lockText.replace("2.1.283", "9.9.9"),
-      previousId: seedId,
-      candidateTag: "aos-dev:candidate-manual",
-      daemonHost: "unix:///somewhere-else.sock",
-      hash: "deadbeef",
-      agents: "claude",
-      phase: "verified",
-      candidateId: "sha256:fakemissing",
-    };
-    writeFileSync(journalPath, JSON.stringify(journal));
-    process.env.FAKE_DOCKER_BUILD_FAIL = "1";
-    const captured: string[] = [];
-    const originalError = console.error;
-    console.error = (...args: unknown[]) => captured.push(args.join(" "));
-    try {
-      assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 1);
-    } finally {
-      console.error = originalError;
-      delete process.env.FAKE_DOCKER_BUILD_FAIL;
-    }
-    assert.ok(existsSync(journalPath), "other daemon's journal preserved");
-    assert.ok(captured.some((line) => line.includes("another Docker daemon")), captured.join(" | "));
-    assert.equal(imageInspection()!.id, seedId);
   });
 
   test("CLI cancellation kills the build process group and never publishes, even if the child exits 0", async () => {
@@ -1197,7 +1132,7 @@ describe("image transactions", () => {
   test("SIGINT and SIGTERM to the CLI stop its build child and exit 128+signal", async () => {
     const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
     const before = readAgentPins(DOCKER_CONTEXT_DIR).get("claude")!.version;
-    for (const [signal, expected] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+    for (const [signal, expected] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
       // The CLI scrubs its host env, so the fake docker finds its state (and build sleep) via TMPDIR.
       const caseTmp = join(base, `txn-cli-tmp-${signal}`);
       const state = join(caseTmp, "aos-fake-docker-state");
