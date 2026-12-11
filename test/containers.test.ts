@@ -25,14 +25,14 @@ import {
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { dockerSync, DOCKER_CONTEXT_DIR, imageInspection, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { AGENTS_LABEL as AGENTS_LBL, CONTEXT_HASH_LABEL as HASH_LBL, daemonHostKey, dockerSync, DOCKER_CONTEXT_DIR, imageInspection, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
 import { imageLabels } from "../src/image.ts";
 import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, type AgentPin } from "../src/agents.ts";
 import { runDoctor } from "../src/doctor.ts";
 import { assertImageReady, buildAgentImage } from "../src/image.ts";
 import { AGENT_PINS_FILE } from "../src/docker.ts";
-import { readAgentPins } from "../src/imageUpdate.ts";
+import { readAgentPins, serializePins, writeAgentPins } from "../src/imageUpdate.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
 import { initCommittedRepo } from "./helpers.ts";
@@ -50,6 +50,7 @@ writeFileSync(
   [
     "#!/usr/bin/env node",
     "const fs = require('fs');",
+    "const cp = require('child_process');",
     "const path = require('path');",
     "const CALL_LOG = " + JSON.stringify(callLog) + ";",
     "const argv = process.argv.slice(2);",
@@ -59,9 +60,10 @@ writeFileSync(
     "if (argv[0] === '--context') argv.splice(0, 2);",
     "const cmd = argv[0];",
     "const stateDir = process.env.FAKE_DOCKER_STATE || (function () { const d = process.env.TMPDIR ? path.join(process.env.TMPDIR, 'aos-fake-docker-state') : ''; return d && fs.existsSync(d) ? d : ''; })();",
-    "function loadImages() { try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'images.json'), 'utf8')); } catch { return {}; } }",
+    "function loadImages() { try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'images.json'), 'utf8')); } catch { return { tags: {}, byId: {} }; } }",
     "function saveImages(images) { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(path.join(stateDir, 'images.json'), JSON.stringify(images)); }",
-    "function entryFor(ref, images) { if (images[ref]) return images[ref]; return Object.values(images).find(function (e) { return e.id === ref; }); }",
+    "function entryFor(ref, store) { return store.tags[ref] || store.byId[ref]; }",
+    "function strictMissing(ref, store) { return stateDir && fs.existsSync(path.join(stateDir, 'images.json')) && !entryFor(ref, store); }",
     "function legacyEntry() { let config = {}; try { config = JSON.parse(process.env.FAKE_DOCKER_IMAGE_CONFIG || '{}'); } catch {} return { id: process.env.FAKE_DOCKER_IMAGE_ID || 'sha256:fakeimageid', config: config }; }",
     "(async function () {",
     "if (cmd === 'exec') { if (process.env.FAKE_DOCKER_EXEC_SIGNAL) { const s = process.env.FAKE_DOCKER_EXEC_SIGNAL; process.kill(process.pid, s.startsWith('SIG') ? s : 'SIG' + s); } process.exit(Number(process.env.FAKE_DOCKER_EXEC_STATUS || 0)); }",
@@ -69,23 +71,27 @@ writeFileSync(
     "if (cmd === 'rm') { let status = 0; for (const arg of argv.slice(1)) { if (arg.startsWith('-')) continue; if (process.env.FAKE_DOCKER_RM_FAIL && arg === process.env.FAKE_DOCKER_RM_FAIL) { process.stderr.write('Error: No such container: ' + arg + '\\n'); status = 1; } else process.stdout.write(arg + '\\n'); } process.exit(status); }",
     "if (cmd === 'version') { process.stdout.write('27.0.0'); process.exit(0); }",
     "if (cmd === 'image' && argv[1] === 'inspect') {",
+    "  if (process.env.FAKE_DOCKER_INSPECT_FAIL) { process.stderr.write('Error: daemon unavailable\\n'); process.exit(1); }",
     "  const ref = argv[2]; const fmt = argv[argv.indexOf('--format') + 1] || '';",
-    "  const images = stateDir ? loadImages() : {};",
-    "  if (fmt.indexOf('{{.Id}}') !== -1) { if (process.env.FAKE_DOCKER_IMAGE_GONE) process.exit(1); const e = entryFor(ref, images); if (e) { process.stdout.write(e.id); process.exit(0); } const legacy = legacyEntry(); if (ref === legacy.id || ref === 'aos-dev:local') { process.stdout.write(legacy.id); process.exit(0); } process.exit(1); }",
+    "  const images = stateDir ? loadImages() : { tags: {}, byId: {} };",
+    "  if (fmt.indexOf('{{.Id}}') !== -1) { if (process.env.FAKE_DOCKER_IMAGE_GONE) process.exit(1); const e = entryFor(ref, images); if (e) { process.stdout.write(e.id); process.exit(0); } if (strictMissing(ref, images)) { process.stderr.write('Error: No such image: ' + ref + '\\n'); process.exit(1); } const legacy = legacyEntry(); if (ref === legacy.id || ref === 'aos-dev:local') { process.stdout.write(legacy.id); process.exit(0); } process.exit(1); }",
+    "  if (strictMissing(ref, images)) { process.stderr.write('Error: No such image: ' + ref + '\\n'); process.exit(1); }",
     "  const entry = entryFor(ref, images) || legacyEntry();",
     "  if (fmt.indexOf('.Config') !== -1) { process.stdout.write(JSON.stringify(entry.config)); } else { process.stdout.write(JSON.stringify({ Id: entry.id, Config: entry.config })); }",
     "  process.exit(0);",
     "}",
-    "if (cmd === 'image' && argv[1] === 'rm') { if (stateDir) { const images = loadImages(); delete images[argv[2]]; saveImages(images); } process.exit(0); }",
-    "if (cmd === 'tag') { const images = loadImages(); const e = entryFor(argv[1], images); if (!e) process.exit(1); images[argv[2]] = e; saveImages(images); process.exit(0); }",
+    "if (cmd === 'image' && argv[1] === 'rm') { if (stateDir) { const images = loadImages(); delete images.tags[argv[2]]; saveImages(images); } process.exit(0); }",
+    "if (cmd === 'tag') { const images = loadImages(); const e = entryFor(argv[1], images); if (!e) process.exit(1); images.tags[argv[2]] = e; saveImages(images); process.exit(0); }",
     "if (cmd === 'build') {",
     "  const chunks = []; for await (const chunk of process.stdin) chunks.push(chunk); const dockerfile = Buffer.concat(chunks).toString('utf8');",
     "  const labels = {}; let tag = '';",
     "  for (let i = 1; i < argv.length; i++) { if (argv[i] === '--label') { const kv = argv[++i].split('='); labels[kv[0]] = kv.slice(1).join('='); } else if (argv[i] === '-t' || argv[i] === '--tag') { tag = argv[++i]; } else if (argv[i].startsWith('--label=')) { const kv = argv[i].slice(8).split('='); labels[kv[0]] = kv.slice(1).join('='); } else if (argv[i].startsWith('--tag=')) { tag = argv[i].slice(6); } }",
     "  if (stateDir) { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(path.join(stateDir, 'last-dockerfile'), dockerfile); fs.writeFileSync(path.join(stateDir, 'build-started'), '1'); }",
+    "  if (process.env.FAKE_DOCKER_BUILD_EXIT0_ON_SIGNAL || (stateDir && fs.existsSync(path.join(stateDir, 'exit0-on-signal')))) { const exit0 = function () { setTimeout(function () { process.exit(0); }, 50); }; process.on('SIGINT', exit0); process.on('SIGTERM', exit0); }",
+    "  if (process.env.FAKE_DOCKER_BUILD_CHILD || (stateDir && fs.existsSync(path.join(stateDir, 'child')))) { const gc = cp.spawn('sleep', ['30']); if (stateDir) fs.writeFileSync(path.join(stateDir, 'grandchild.pid'), String(gc.pid)); }",
     "  let sleepMs = Number(process.env.FAKE_DOCKER_BUILD_SLEEP_MS || 0); if (!sleepMs && stateDir) { try { sleepMs = Number(fs.readFileSync(path.join(stateDir, 'sleep-ms'), 'utf8')); } catch {} } if (sleepMs > 0) await new Promise(function (r) { setTimeout(r, sleepMs); });",
     "  if (process.env.FAKE_DOCKER_BUILD_FAIL) process.exit(1);",
-    "  if (stateDir) { let n = 0; try { n = Number(fs.readFileSync(path.join(stateDir, 'counter'), 'utf8')); } catch {} n++; fs.writeFileSync(path.join(stateDir, 'counter'), String(n)); const images = loadImages(); images[tag] = { id: 'sha256:fake' + n, config: { User: process.env.FAKE_DOCKER_IMAGE_USER || '', Labels: labels } }; saveImages(images); }",
+    "  if (stateDir) { let n = 0; try { n = Number(fs.readFileSync(path.join(stateDir, 'counter'), 'utf8')); } catch {} n++; fs.writeFileSync(path.join(stateDir, 'counter'), String(n)); const images = loadImages(); const entry = { id: 'sha256:fake' + n, config: { User: process.env.FAKE_DOCKER_IMAGE_USER || '', Labels: labels } }; images.tags[tag] = entry; images.byId[entry.id] = entry; saveImages(images); }",
     "  process.exit(0);",
     "}",
     "process.exit(0);",
@@ -125,6 +131,7 @@ beforeEach(() => {
   delete process.env.FAKE_DOCKER_BUILD_FAIL;
   delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
   delete process.env.FAKE_DOCKER_IMAGE_USER;
+  delete process.env.FAKE_DOCKER_INSPECT_FAIL;
 });
 
 describe("removeLaunchContainers", () => {
@@ -1015,6 +1022,176 @@ describe("image transactions", () => {
     assert.equal(await childExit, 0);
     assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes("FROM base AS agent-agy"));
     assert.ok(assertImageReady(hostIds(), agentSpec("agy"), dockerDir).id);
+  });
+
+  test("recovery rolls a retagged-but-unpublished update back, preserving the journal on inspect failure", async () => {
+    const state = fakeState("recover-state");
+    const dockerDir = copyDockerDir("recover-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    const oldVersion = readAgentPins(dockerDir).get("claude")!.version;
+
+    // Build the candidate content on a copy whose lock already has the new pin, then simulate
+    // the crash window: candidate retagged as current, pins not yet published, journal verified.
+    const candidateDocker = copyDockerDir("recover-candidate-docker");
+    const candPins = new Map(readAgentPins(candidateDocker));
+    candPins.set("claude", { version: "9.9.9" });
+    writeAgentPins(candPins, candidateDocker);
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir: candidateDocker }), 0);
+    const candidateId = imageInspection()!.id;
+    assert.notEqual(candidateId, seedId);
+    assert.ok(dockerSync(["tag", candidateId, "aos-dev:candidate-manual"]).ok);
+    const candidateLabels = imageInspection()!.config.Labels!;
+    const journal = {
+      previous: readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"),
+      next: serializePins(candPins),
+      previousId: seedId,
+      candidateTag: "aos-dev:candidate-manual",
+      daemonHost: daemonHostKey(),
+      hash: candidateLabels[HASH_LBL],
+      agents: candidateLabels[AGENTS_LBL],
+      phase: "verified",
+      candidateId,
+    };
+    const journalPath = join(dockerDir, ".agents.lock.aos-journal");
+    writeFileSync(journalPath, JSON.stringify(journal));
+
+    const captured: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => captured.push(args.join(" "));
+    try {
+      // Transient inspect failure: journal preserved, tag untouched.
+      process.env.FAKE_DOCKER_INSPECT_FAIL = "1";
+      process.env.FAKE_DOCKER_BUILD_FAIL = "1";
+      assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 1);
+      assert.ok(existsSync(journalPath), "journal preserved on ambiguous inspect failure");
+      delete process.env.FAKE_DOCKER_INSPECT_FAIL;
+      captured.length = 0;
+      // Recovery on the original daemon rolls the tag back to the seed image; the build then fails.
+      assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 1);
+    } finally {
+      console.error = originalError;
+      delete process.env.FAKE_DOCKER_INSPECT_FAIL;
+      delete process.env.FAKE_DOCKER_BUILD_FAIL;
+    }
+    assert.ok(captured.some((line) => line.includes("rolled back")), captured.join(" | "));
+    assert.equal(imageInspection()!.id, seedId);
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, oldVersion);
+    assert.equal(existsSync(journalPath), false);
+    assert.ok(state);
+  });
+
+  test("recovery leaves another daemon's journal untouched", async () => {
+    fakeState("recover-other-state");
+    const dockerDir = copyDockerDir("recover-other-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    const journalPath = join(dockerDir, ".agents.lock.aos-journal");
+    const lockText = readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8");
+    const journal = {
+      previous: lockText,
+      next: lockText.replace("2.1.283", "9.9.9"),
+      previousId: seedId,
+      candidateTag: "aos-dev:candidate-manual",
+      daemonHost: "unix:///somewhere-else.sock",
+      hash: "deadbeef",
+      agents: "claude",
+      phase: "verified",
+      candidateId: "sha256:fakemissing",
+    };
+    writeFileSync(journalPath, JSON.stringify(journal));
+    process.env.FAKE_DOCKER_BUILD_FAIL = "1";
+    const captured: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => captured.push(args.join(" "));
+    try {
+      assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 1);
+    } finally {
+      console.error = originalError;
+      delete process.env.FAKE_DOCKER_BUILD_FAIL;
+    }
+    assert.ok(existsSync(journalPath), "other daemon's journal preserved");
+    assert.ok(captured.some((line) => line.includes("another Docker daemon")), captured.join(" | "));
+    assert.equal(imageInspection()!.id, seedId);
+  });
+
+  test("CLI cancellation kills the build process group and never publishes, even if the child exits 0", async () => {
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    // Grandchild: the fake build spawns a `sleep` in its process group; a PID-targeted SIGTERM to
+    // the CLI must take the whole group down, not just the fake docker process.
+    {
+      const caseTmp = join(base, "txn-group-child");
+      const state = join(caseTmp, "aos-fake-docker-state");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "sleep-ms"), "30000");
+      writeFileSync(join(state, "child"), "1");
+      const child = spawn(process.execPath, [cliPath, "image", "build"], {
+        env: { ...process.env, TMPDIR: caseTmp, AOS_ROOT: join(base, "txn-group-root-child") },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child.on("close", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await waitFor(join(state, "grandchild.pid"));
+      const grandchildPid = Number(readFileSync(join(state, "grandchild.pid"), "utf8"));
+      child.kill("SIGTERM");
+      let rejectTimer: NodeJS.Timeout | undefined;
+      let result: { code: number | null; signal: NodeJS.Signals | null };
+      try {
+        result = await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            rejectTimer = setTimeout(() => reject(new Error("CLI did not exit after SIGTERM")), 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(rejectTimer);
+      }
+      assert.equal(result.code, 143);
+      for (let i = 0; i < 40; i++) {
+        try {
+          process.kill(grandchildPid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.throws(() => process.kill(grandchildPid, 0), "build grandchild was killed with its group");
+    }
+    // Exit-0-on-signal: the build child exits 0 after the signal; aos must still report the
+    // cancellation and publish nothing.
+    {
+      const caseTmp = join(base, "txn-group-exit0");
+      const state = join(caseTmp, "aos-fake-docker-state");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "sleep-ms"), "30000");
+      writeFileSync(join(state, "exit0-on-signal"), "1");
+      const child = spawn(process.execPath, [cliPath, "image", "build"], {
+        env: { ...process.env, TMPDIR: caseTmp, AOS_ROOT: join(base, "txn-group-root-exit0") },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child.on("close", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await waitFor(join(state, "build-started"));
+      child.kill("SIGTERM");
+      let rejectTimer: NodeJS.Timeout | undefined;
+      let result: { code: number | null; signal: NodeJS.Signals | null };
+      try {
+        result = await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            rejectTimer = setTimeout(() => reject(new Error("CLI did not exit after SIGTERM")), 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(rejectTimer);
+      }
+      assert.equal(result.code, 143);
+      const imagesPath = join(state, "images.json");
+      const tags = existsSync(imagesPath) ? (JSON.parse(readFileSync(imagesPath, "utf8")) as { tags: Record<string, unknown> }).tags : {};
+      assert.equal(tags["aos-dev:local"], undefined, "nothing published after cancellation");
+    }
   });
 
   test("SIGINT and SIGTERM to the CLI stop its build child and exit 128+signal", async () => {
