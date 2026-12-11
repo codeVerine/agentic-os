@@ -9,7 +9,7 @@ import { setupGithubApp } from "./githubSetup.ts";
 import { initRoot } from "./init.ts";
 import { launchAgent } from "./launch.ts";
 import { loginAgent } from "./login.ts";
-import { aosPaths, aosRoot } from "./paths.ts";
+import { aosPaths, aosRoot, imageBuildLockPath } from "./paths.ts";
 import { installTreehouse, parseTreehouseInstallArgs, TREEHOUSE_PINNED_VERSION } from "./treehouse.ts";
 import { checkLatestVersions, confirmPrompt, formatUpdatePlan, readAgentPins } from "./imageUpdate.ts";
 import { guardStatus, installGuard, removeGuard } from "./guard.ts";
@@ -93,8 +93,8 @@ async function main(argv: readonly string[]): Promise<number> {
     }
     case "image": {
       const [sub, ...args] = rest;
-      if (sub === "build") return imageBuild(args);
-      if (sub === "update") return imageUpdate(args, hostEnv);
+      if (sub === "build") return imageBuild(args, imageBuildLockPath(paths.root));
+      if (sub === "update") return imageUpdate(args, hostEnv, imageBuildLockPath(paths.root));
       throw new AosError("Usage: aos image build [--agents=<list>] [docker build args] | aos image update [--check] [--yes]");
     }
     case "secrets": {
@@ -153,14 +153,14 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 }
 
-async function imageBuild(args: readonly string[]): Promise<number> {
+async function imageBuild(args: readonly string[], lockPath: string): Promise<number> {
   const { agents: requested, dockerArgs } = parseImageBuildArgs(args);
   // Agent-list resolution and the building/dropped notices happen inside buildAgentImage,
   // under the image-build lock, so a queued rebuild sees the list its predecessor published.
-  return await buildAgentImage(hostIds(), requested, dockerArgs);
+  return await buildAgentImage(hostIds(), requested, dockerArgs, { lockPath });
 }
 
-async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv): Promise<number> {
+async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv, lockPath: string): Promise<number> {
   const checkOnly = args.includes("--check");
   const assumeYes = args.includes("--yes");
   const unknown = args.filter((arg) => arg !== "--check" && arg !== "--yes");
@@ -177,7 +177,7 @@ async function imageUpdate(args: readonly string[], hostEnv: NodeJS.ProcessEnv):
     console.log(`aos: leaving ${AGENT_PINS_FILE} unchanged.`);
     return 0;
   }
-  return await buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates });
+  return await buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates, lockPath });
 }
 
 try {

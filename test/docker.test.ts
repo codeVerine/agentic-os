@@ -89,6 +89,6 @@ describe("imageProblem", () => {
 
   test("asks for a rebuild when the context hash label differs", () => {
     const config = { ...current, Labels: { "aos.context-hash": "old", "aos.agents": "claude" } };
-    assert.match(imageProblem(config, ids, hashFor) ?? "", /different version of aos's docker\/ directory\. Run "aos image build" again/);
+    assert.match(imageProblem(config, ids, hashFor) ?? "", /different version of aos's docker\/ directory\. Run "aos image update" or "aos image build" again/);
   });
 });

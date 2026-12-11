@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { agentSpec } from "../src/agents.ts";
-import { acquireImageBuildLock, imageBuildLockPath, releaseImageBuildLock } from "../src/docker.ts";
+import { acquireImageBuildLock, releaseImageBuildLock } from "../src/docker.ts";
 import { AosError } from "../src/errors.ts";
 import { addAgentCommand, expectedImageHash, imageLabels, missingAgentProblem, parseImageBuildArgs, resolveImageAgents } from "../src/image.ts";
 
@@ -99,9 +99,10 @@ describe("resolveImageAgents", () => {
 
 describe("image build lock", () => {
   test("is reentrant in one process, and a second process cannot take it while held", async () => {
+    const lockPath = join(mkdtempSync(join(tmpdir(), "aos-lock-path-")), "image-build.lock");
     // Reentrant: an update holding the lock can still build inside it.
-    acquireImageBuildLock();
-    acquireImageBuildLock();
+    acquireImageBuildLock(lockPath);
+    acquireImageBuildLock(lockPath);
     releaseImageBuildLock();
     releaseImageBuildLock();
 
@@ -113,22 +114,22 @@ describe("image build lock", () => {
     const script = [
       `import { acquireImageBuildLock, releaseImageBuildLock } from ${JSON.stringify(dockerUrl)};`,
       `import { writeFileSync } from "node:fs";`,
-      `acquireImageBuildLock();`,
+      `acquireImageBuildLock(process.env.AOS_TEST_LOCK);`,
       `writeFileSync(process.env.AOS_TEST_MARKER, "held");`,
       `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900);`,
       `releaseImageBuildLock();`,
     ].join("\n");
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      env: { ...process.env, AOS_TEST_MARKER: marker },
+      env: { ...process.env, AOS_TEST_MARKER: marker, AOS_TEST_LOCK: lockPath },
       stdio: "ignore",
     });
     const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
     for (let i = 0; i < 100 && !existsSync(marker); i++) await new Promise((r) => setTimeout(r, 50));
     assert.ok(existsSync(marker), "child took the lock");
-    assert.ok(existsSync(imageBuildLockPath()));
-    assert.throws(() => acquireImageBuildLock(200), /Timed out waiting/);
+    assert.ok(existsSync(lockPath));
+    assert.throws(() => acquireImageBuildLock(lockPath, 200), /Timed out waiting/);
     assert.equal(await exited, 0);
-    acquireImageBuildLock(1000);
+    acquireImageBuildLock(lockPath, 1000);
     releaseImageBuildLock();
   });
 });

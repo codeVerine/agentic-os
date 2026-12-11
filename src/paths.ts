@@ -68,6 +68,11 @@ export function aosPaths(root: string): AosPaths {
   };
 }
 
+/** The image-build writer lock: one fixed file in existing private run state, never TMPDIR. */
+export function imageBuildLockPath(root: string = aosRoot()): string {
+  return join(aosPaths(root).run, "image-build.lock");
+}
+
 /** Refuses to run before `aos init` has created the secrets directory. */
 export function assertInitialised(paths: AosPaths): void {
   if (!existsSync(paths.secrets)) throw new AosError(`${paths.secrets} does not exist. Run "aos init" first.`);
