@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_NAMES, AGENT_SPECS, agentSpec, isAgentName, type AgentPin, type AgentSpec } from "./agents.ts";
-import { acquireImageBuildLock, AGENTS_LABEL, AGENT_PINS_FILE, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, dockerSync, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, imageProblem, IMAGE, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
+import { acquireImageBuildLock, AGENTS_LABEL, AGENT_PINS_FILE, assertAllowedDockerBuildArgs, buildImage, CONTEXT_HASH_LABEL, contextHash, daemonHostKey, dockerSync, DOCKER_CONTEXT_DIR, imageConfig, imageInspection, imagePresent, lookupImage, imageProblem, IMAGE, parseAgentsLabel, releaseImageBuildLock, type HostIds, type ImageConfig } from "./docker.ts";
 import { generateDockerfile, TEMPLATE_FILE } from "./dockerfile.ts";
 import { AosError } from "./errors.ts";
 import { readAgentPins, serializePins, validatePin, VERSION, writePinsAtomic } from "./imageUpdate.ts";
@@ -157,7 +157,7 @@ export function resolveImageAgents(
   return { specs: AGENT_SPECS.filter((spec) => names.includes(spec.name)), dropped };
 }
 
-/** Hidden journal recording an interrupted pin update: previous/next lock texts and its candidate image. */
+/** Hidden journal recording an interrupted pin update: the previous lock text and image ID, and its candidate. */
 function pinsJournalPath(dockerDir: string): string {
   return join(dockerDir, ".agents.lock.aos-journal");
 }
@@ -165,7 +165,9 @@ function pinsJournalPath(dockerDir: string): string {
 interface PinJournal {
   readonly previous: string;
   readonly next: string;
+  readonly previousId?: string;
   readonly candidateTag: string;
+  readonly daemonHost: string;
   readonly hash: string;
   readonly agents: string;
   readonly phase: "building" | "verified";
@@ -181,11 +183,18 @@ function retagImage(id: string): boolean {
 }
 
 /**
- * Completes or abandons a journaled pin update interrupted by a crash, under the image-build lock.
- * Published already (lock holds the new pins): just clear the journal. Never published and only
- * built: drop the candidate tag and journal, the old image and pins stay active. Verified but not
- * published: finish publication (retag the candidate, write the new pins) so launches are not left
- * with a mismatched image and pins. A lock file edited since the journal was written wins as-is.
+ * Conservatively settles a journaled pin update interrupted by a crash, under the image-build
+ * lock. It never completes a publication; when in doubt it keeps the old pins, restores the old
+ * image tag if the candidate was already retagged, preserves the journal for a later attempt on
+ * the right daemon, and tells the user to rerun `aos image update`. Cases:
+ * - journal for another daemon: preserve it untouched (that daemon's recovery comes first).
+ * - pins already published (lock holds the new text): consistent, just clear the journal.
+ * - lock file edited since: the edit wins, clear the journal.
+ * - publication never reached the tag: drop the candidate tag and journal; old pair intact.
+ * - candidate was retagged but pins were not published: retag the recorded previous image back
+ *   (or remove the tag when there was none), so the old pair is consistent again.
+ * - anything ambiguous (daemon unreachable, previous image gone): preserve or clear only as
+ *   noted inline, and warn to rerun `aos image update`.
  */
 function recoverJournal(dockerDir: string): void {
   const journalPath = pinsJournalPath(dockerDir);
@@ -197,42 +206,60 @@ function recoverJournal(dockerDir: string): void {
     rmSync(journalPath, { force: true });
     return;
   }
+  if (journal.daemonHost !== daemonHostKey()) {
+    console.error(
+      `aos: an interrupted image update belongs to another Docker daemon (${journal.daemonHost}); leaving it for recovery there. Run "aos image update" on that daemon to settle it.`,
+    );
+    return;
+  }
   const lockPath = join(dockerDir, AGENT_PINS_FILE);
   let currentText: string;
   try {
     currentText = readFileSync(lockPath, "utf8");
   } catch {
-    rmSync(journalPath, { force: true });
+    console.error(`aos: an interrupted image update could not be checked (${lockPath} unreadable); rerun "aos image update" to settle it.`);
     return;
   }
   if (currentText === journal.next || currentText !== journal.previous) {
     rmSync(journalPath, { force: true });
     return;
   }
-  if (journal.phase !== "verified") {
+  const current = lookupImage();
+  if (current.status === "unavailable") {
+    console.error(`aos: an interrupted image update could not be checked (Docker unavailable); its journal was kept. Rerun "aos image update" to settle it.`);
+    return;
+  }
+  const retagged =
+    current.status === "ok" &&
+    ((journal.candidateId !== undefined && current.id === journal.candidateId) ||
+      (journal.phase === "verified" &&
+        current.config.Labels?.[CONTEXT_HASH_LABEL] === journal.hash &&
+        current.config.Labels?.[AGENTS_LABEL] === journal.agents));
+  if (!retagged) {
     removeImageTag(journal.candidateTag);
     rmSync(journalPath, { force: true });
     return;
   }
-  const candidate = imageInspection(journal.candidateTag);
-  const current = imageInspection();
-  const alreadyRetagged =
-    current?.config.Labels?.[CONTEXT_HASH_LABEL] === journal.hash && current?.config.Labels?.[AGENTS_LABEL] === journal.agents;
-  const candidateId = candidate?.id ?? (alreadyRetagged ? current!.id : (journal.candidateId ?? current?.id));
-  if (!candidateId || !imagePresent(candidateId)) {
-    // The verified candidate is gone; refuse to publish pins for an image that is not there. The
-    // previous pins stay in place, and the next build (which the caller is about to run, or the
-    // user runs next) rebuilds a consistent image.
-    removeImageTag(journal.candidateTag);
-    rmSync(journalPath, { force: true });
-    return;
+  // The candidate became the current tag but the new pins were never published: roll the tag back.
+  if (journal.previousId !== undefined) {
+    const previous = lookupImage(journal.previousId);
+    if (previous.status === "unavailable") {
+      console.error(`aos: an interrupted image update could not be rolled back (Docker unavailable); its journal was kept. Rerun "aos image update" to settle it.`);
+      return;
+    }
+    if (previous.status === "missing") {
+      console.error(`aos: an interrupted image update left the new image tagged with the old pins, and the previous image is gone. Rerun "aos image update" to rebuild a matching pair.`);
+      removeImageTag(journal.candidateTag);
+      rmSync(journalPath, { force: true });
+      return;
+    }
+    retagImage(journal.previousId);
+  } else {
+    removeImageTag(IMAGE);
   }
-  if (!retagImage(candidateId)) {
-    throw new AosError(`Completing the interrupted pin update failed: docker could not tag ${candidateId} as ${IMAGE}. Fix Docker and run "aos image build" again.`);
-  }
-  writePinsAtomic(lockPath, journal.next);
-  rmSync(journalPath, { force: true });
+  console.error(`aos: an interrupted image update was rolled back to the previous image and pins. Rerun "aos image update" to retry it.`);
   removeImageTag(journal.candidateTag);
+  rmSync(journalPath, { force: true });
 }
 
 export interface BuildAgentImageOptions {
@@ -285,10 +312,13 @@ export async function buildAgentImage(
       [AGENTS_LABEL]: specs.map((spec) => spec.name).join(","),
     };
     const candidateTag = `aos-dev:candidate-${process.pid}-${randomBytes(4).toString("hex")}`;
+    const before = lookupImage();
     const journal: PinJournal = {
       previous: previousText,
       next: nextText,
+      previousId: before.status === "ok" ? before.id : undefined,
       candidateTag,
+      daemonHost: daemonHostKey(),
       hash: labels[CONTEXT_HASH_LABEL]!,
       agents: labels[AGENTS_LABEL]!,
       phase: "building",

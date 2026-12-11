@@ -152,12 +152,45 @@ export function imagePresent(id: string): boolean {
 }
 
 /**
- * Lock file serializing every writer of the local image tag, keyed by the Docker daemon endpoint
- * and tag (not by checkout: two checkouts on one daemon publish the same tag and must serialize).
+ * The one lock serializing every writer of the local image tag on this host, in the temp dir:
+ * one stable key for the fixed tag, so every checkout, context name, and connection form for the
+ * same daemon (or another daemon publishing the same tag and pins) serializes on the same lock.
  */
 export function imageBuildLockPath(): string {
-  const key = createHash("sha256").update(`${dockerEndpointId() ?? "default"}|${IMAGE}`).digest("hex").slice(0, 16);
+  const key = createHash("sha256").update(`aos-image-build|${IMAGE}`).digest("hex").slice(0, 16);
   return join(tmpdir(), `aos-image-build-${key}.lock`);
+}
+
+/**
+ * Canonical host identity of the pinned Docker daemon, from `dockerEndpointId`: the socket/URL
+ * inside `context <name> (<host>)` or after `DOCKER_HOST=`, so different names or forms for the
+ * same daemon agree. Undefined endpoint (unestablished) is its own key.
+ */
+export function daemonHostKey(): string {
+  const id = dockerEndpointId();
+  if (!id) return "default";
+  if (id.startsWith("DOCKER_HOST=")) return id.slice("DOCKER_HOST=".length);
+  const match = id.match(/\((.*)\)$/);
+  return match ? match[1]! : id;
+}
+
+export type ImageLookup =
+  | { readonly status: "ok"; readonly id: string; readonly config: ImageConfig }
+  | { readonly status: "missing" }
+  | { readonly status: "unavailable" };
+
+/** Inspects an image, distinguishing absent from a daemon that could not be asked. */
+export function lookupImage(image: string = IMAGE): ImageLookup {
+  const result = dockerSync(["image", "inspect", image, "--format", "{{json .}}"]);
+  if (!result.ok) return /No such (image|object)/.test(result.stderr) ? { status: "missing" } : { status: "unavailable" };
+  try {
+    const parsed = JSON.parse(result.stdout) as { Id?: unknown; Config?: ImageConfig };
+    return typeof parsed.Id === "string" && parsed.Id !== ""
+      ? { status: "ok", id: parsed.Id, config: parsed.Config ?? {} }
+      : { status: "unavailable" };
+  } catch {
+    return { status: "unavailable" };
+  }
 }
 
 let imageBuildLockRelease: (() => void) | undefined;
@@ -171,10 +204,6 @@ export function acquireImageBuildLock(timeoutMs: number = 30 * 60_000): void {
   }
   imageBuildLockRelease = acquireSyncFileLock(imageBuildLockPath(), timeoutMs);
   imageBuildLockDepth = 1;
-}
-
-export function isImageBuildLockHeld(): boolean {
-  return imageBuildLockDepth > 0;
 }
 
 export function releaseImageBuildLock(): void {
@@ -234,11 +263,13 @@ export function imageProblem(
 }
 
 /**
- * Runs docker build with the generated Dockerfile on stdin, tagging `tag`. Async, with SIGINT and
- * SIGTERM forwarded to the docker child (and swallowed here), so a build interrupted by signal
- * stops its child, resolves 128+signal, and lets the caller release its lock only after the child
- * has stopped; a terminal Ctrl+C reaches both processes anyway. Extra args are re-checked here,
- * so no caller can smuggle in an option that replaces aos's inputs or output.
+ * Runs docker build with the generated Dockerfile on stdin, tagging `tag`, in its own process
+ * group. A SIGINT/SIGTERM handled here (default death swallowed) is recorded, forwarded to the
+ * whole build process group (the Docker CLI and its Buildx/plugin children, which a PID-only
+ * signal may never reach), escalated to SIGKILL after a bounded grace period, and always resolves
+ * 128+signal — even if the child then exits 0 — so a cancelled build is never published and the
+ * caller's lock is held until the child has stopped. Extra args are re-checked here, so no caller
+ * can smuggle in an option that replaces aos's inputs or output.
  */
 export async function buildImage(
   ids: HostIds,
@@ -264,15 +295,32 @@ export async function buildImage(
     DOCKER_CONTEXT_DIR,
   ];
   return await new Promise<number>((resolve, reject) => {
-    const child = spawn("docker", args, { stdio: ["pipe", "inherit", "inherit"] });
+    const child = spawn("docker", args, { stdio: ["pipe", "inherit", "inherit"], detached: true });
+    let cancelled: NodeJS.Signals | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const killGroup = (signal: NodeJS.Signals): void => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // Already gone.
+        }
+      }
+    };
     const forward = (signal: NodeJS.Signals): void => {
-      child.kill(signal);
+      cancelled ??= signal;
+      killGroup(signal);
+      killTimer ??= setTimeout(() => killGroup("SIGKILL"), 5_000);
     };
     process.on("SIGINT", forward);
     process.on("SIGTERM", forward);
     const cleanup = (): void => {
       process.off("SIGINT", forward);
       process.off("SIGTERM", forward);
+      if (killTimer) clearTimeout(killTimer);
     };
     child.stdin.on("error", () => {
       // The "error" handler below reports a failed start; a broken pipe while writing is its echo.
@@ -283,7 +331,8 @@ export async function buildImage(
     });
     child.on("close", (code, killedBy) => {
       cleanup();
-      if (code !== null) resolve(code);
+      if (cancelled) resolve(128 + (signalConstants.signals[cancelled] ?? 1));
+      else if (code !== null) resolve(code);
       else resolve(128 + (killedBy ? (signalConstants.signals[killedBy] ?? 1) : 1));
     });
     child.stdin.end(dockerfile);
