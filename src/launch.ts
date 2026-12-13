@@ -17,7 +17,8 @@ import {
   writeEnvFile,
 } from "./container.ts";
 import { applyDefaults } from "./defaults.ts";
-import { assertImageMatchesHost, hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
+import { hostIds, IMAGE, removeLaunchContainers, SANDBOX_HOME } from "./docker.ts";
+import { assertImageReady, assertImageStillAvailable } from "./image.ts";
 import { AosError } from "./errors.ts";
 import { cleanupOnExit } from "./exit.ts";
 import { gitOrEmpty, safeDirectoryEnv } from "./git.ts";
@@ -115,7 +116,8 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
   assertInitialised(paths);
   progress.phase("image");
   const ids = hostIds();
-  const image = assertImageMatchesHost(ids);
+  const ready = assertImageReady(ids, spec);
+  const image = ready.config;
   const toolchain = image.Labels?.["aos.npm-toolchain"];
   if (!toolchain || !/^linux-(?:amd64|arm64)-bookworm-node\d+\.\d+\.\d+$/.test(toolchain)) {
     throw new AosError(`Image ${IMAGE} has no valid aos.npm-toolchain label. Run "aos image build" again.`);
@@ -202,7 +204,7 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
     // The session's git directory has a `host` remote for the repository's own branches; fetching it gives the
     // agent the Mac's local and unpushed branches as host/<branch> before it starts.
     const fetchHost = session ? `(git fetch -q ${HOST_REMOTE_NAME} >/dev/null 2>&1 || true) && ` : "";
-    const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, agentArgs);
+    const argv = agentExecArgv(workdir, `${fetchHost}${setup}`, spec.command, [...spec.launchArgs, ...agentArgs]);
 
     progress.phase("heartbeat");
     mkdirSync(paths.run, { recursive: true });
@@ -357,10 +359,11 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
         : undefined;
     progress.phase("container");
     const worktreeId = target.session?.id ?? target.freshLease?.id;
+    assertImageStillAvailable(ready);
     startContainer({
       launchId,
       name: containerName,
-      image: IMAGE,
+      image: ready.id,
       ids,
       workdir: sandboxProjectRoot,
       mounts,

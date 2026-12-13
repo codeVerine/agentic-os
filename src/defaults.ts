@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { AosError } from "./errors.ts";
-import { readTextFileInside, writePrivateFileAtomic } from "./fsutil.ts";
+import { lockPathForFile, readTextFileInside, withSyncFileLock, writePrivateFileAtomic } from "./fsutil.ts";
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
 export interface JsonObject {
@@ -41,6 +41,12 @@ export function fillMissing(existing: JsonObject, defaults: JsonObject): { merge
 
 export function applyDefaults(agentDir: string, defaults: DefaultsFile): void {
   const path = join(agentDir, defaults.file);
+  // Under the same host-only lock addJsonListEntry takes for the same file (in the temp dir, not
+  // beside the file in agent-writable state), so two launches cannot overwrite each other's writes.
+  withSyncFileLock(lockPathForFile(path), () => applyDefaultsLocked(path, agentDir, defaults));
+}
+
+function applyDefaultsLocked(path: string, agentDir: string, defaults: DefaultsFile): void {
   let existing: JsonObject = {};
   const text = readTextFileInside(agentDir, path);
   if (text !== undefined) {

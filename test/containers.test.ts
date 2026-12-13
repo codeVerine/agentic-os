@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,9 +25,14 @@ import {
   watchdogScript,
   writeEnvFile,
 } from "../src/container.ts";
-import { contextHash, dockerSync, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { dockerSync, DOCKER_CONTEXT_DIR, imageInspection, leftoverContainers, hostIds, removeContainers, removeLaunchContainers, runningLaunchContainers, survivingWorktreeContainers } from "../src/docker.ts";
+import { imageLabels } from "../src/image.ts";
 import { LOGIN_LOADER_SCRIPT, loginAgent } from "../src/login.ts";
-import { AGENT_SPECS } from "../src/agents.ts";
+import { AGENT_NAMES, AGENT_SPECS, agentSpec, type AgentPin } from "../src/agents.ts";
+import { runDoctor } from "../src/doctor.ts";
+import { assertImageReady, buildAgentImage } from "../src/image.ts";
+import { AGENT_PINS_FILE } from "../src/docker.ts";
+import { readAgentPins } from "../src/imageUpdate.ts";
 import { aosPaths } from "../src/paths.ts";
 import { projectKey, readRegistry } from "../src/registry.ts";
 import { initCommittedRepo } from "./helpers.ts";
@@ -42,29 +47,57 @@ const callLog = join(base, "docker.log");
 mkdirSync(binDir);
 writeFileSync(
   join(binDir, "docker"),
-  `#!/bin/sh
-case "$1" in context) printf '%s\t%s' "\${FAKE_DOCKER_CONTEXT_NAME:-}" "\${FAKE_DOCKER_CONTEXT_HOST:-}"; exit 0 ;; esac
-echo "$@" >> "${callLog}"
-[ -n "$FAKE_DOCKER_RECORD_ENV" ] && echo "env:$HTTP_PROXY|$ANTHROPIC_API_KEY" >> "${callLog}"
-[ "$1" = "--context" ] && shift 2
-case "$1" in
-  exec) if [ -n "$FAKE_DOCKER_EXEC_SIGNAL" ]; then kill -s "$FAKE_DOCKER_EXEC_SIGNAL" $$; fi
-    exit "\${FAKE_DOCKER_EXEC_STATUS:-0}" ;;
-  ps) if [ -n "$FAKE_DOCKER_HANG" ]; then trap "" TERM; sleep 30; fi
-    if [ -n "$FAKE_DOCKER_PS_FAIL" ]; then echo "Error: daemon down" >&2; exit 1; fi
-    printf '%s' "$FAKE_DOCKER_PS" ;;
-  rm) shift; status=0
-    for arg in "$@"; do
-      case "$arg" in
-        -*) ;;
-        "$FAKE_DOCKER_RM_FAIL") echo "Error: No such container: $arg" >&2; status=1 ;;
-        *) echo "$arg" ;;
-      esac
-    done
-    exit $status ;;
-  image) printf '%s' "$FAKE_DOCKER_IMAGE_CONFIG" ;;
-esac
-`,
+  [
+    "#!/usr/bin/env node",
+    "const fs = require('fs');",
+    "const cp = require('child_process');",
+    "const path = require('path');",
+    "const CALL_LOG = " + JSON.stringify(callLog) + ";",
+    "const argv = process.argv.slice(2);",
+    "if (argv[0] === 'context') { process.stdout.write((process.env.FAKE_DOCKER_CONTEXT_NAME || '') + '\\t' + (process.env.FAKE_DOCKER_CONTEXT_HOST || '')); process.exit(0); }",
+    "fs.appendFileSync(CALL_LOG, argv.join(' ') + '\\n');",
+    "if (process.env.FAKE_DOCKER_RECORD_ENV) fs.appendFileSync(CALL_LOG, 'env:' + (process.env.HTTP_PROXY || '') + '|' + (process.env.ANTHROPIC_API_KEY || '') + '\\n');",
+    "if (argv[0] === '--context') argv.splice(0, 2);",
+    "const cmd = argv[0];",
+    "const stateDir = process.env.FAKE_DOCKER_STATE || (function () { const d = process.env.TMPDIR ? path.join(process.env.TMPDIR, 'aos-fake-docker-state') : ''; return d && fs.existsSync(d) ? d : ''; })();",
+    "function loadImages() { try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'images.json'), 'utf8')); } catch { return { tags: {}, byId: {} }; } }",
+    "function saveImages(images) { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(path.join(stateDir, 'images.json'), JSON.stringify(images)); }",
+    "function entryFor(ref, store) { return store.tags[ref] || store.byId[ref]; }",
+    "function strictMissing(ref, store) { return stateDir && fs.existsSync(path.join(stateDir, 'images.json')) && !entryFor(ref, store); }",
+    "function legacyEntry() { let config = {}; try { config = JSON.parse(process.env.FAKE_DOCKER_IMAGE_CONFIG || '{}'); } catch {} return { id: process.env.FAKE_DOCKER_IMAGE_ID || 'sha256:fakeimageid', config: config }; }",
+    "(async function () {",
+    "if (cmd === 'exec') { if (process.env.FAKE_DOCKER_EXEC_SIGNAL) { const s = process.env.FAKE_DOCKER_EXEC_SIGNAL; process.kill(process.pid, s.startsWith('SIG') ? s : 'SIG' + s); } process.exit(Number(process.env.FAKE_DOCKER_EXEC_STATUS || 0)); }",
+    "if (cmd === 'ps') { if (process.env.FAKE_DOCKER_HANG) { process.on('SIGTERM', function () {}); await new Promise(function (r) { setTimeout(r, 30000); }); } if (process.env.FAKE_DOCKER_PS_FAIL) { process.stderr.write('Error: daemon down\\n'); process.exit(1); } process.stdout.write(process.env.FAKE_DOCKER_PS || ''); process.exit(0); }",
+    "if (cmd === 'rm') { let status = 0; for (const arg of argv.slice(1)) { if (arg.startsWith('-')) continue; if (process.env.FAKE_DOCKER_RM_FAIL && arg === process.env.FAKE_DOCKER_RM_FAIL) { process.stderr.write('Error: No such container: ' + arg + '\\n'); status = 1; } else process.stdout.write(arg + '\\n'); } process.exit(status); }",
+    "if (cmd === 'version') { process.stdout.write('27.0.0'); process.exit(0); }",
+    "if (cmd === 'image' && argv[1] === 'inspect') {",
+    "  if (process.env.FAKE_DOCKER_INSPECT_FAIL) { process.stderr.write('Error: daemon unavailable\\n'); process.exit(1); }",
+    "  const ref = argv[2]; const fmt = argv[argv.indexOf('--format') + 1] || '';",
+    "  const images = stateDir ? loadImages() : { tags: {}, byId: {} };",
+    "  if (fmt.indexOf('{{.Id}}') !== -1) { if (process.env.FAKE_DOCKER_IMAGE_GONE) process.exit(1); const e = entryFor(ref, images); if (e) { process.stdout.write(e.id); process.exit(0); } if (strictMissing(ref, images)) { process.stderr.write('Error: No such image: ' + ref + '\\n'); process.exit(1); } const legacy = legacyEntry(); if (ref === legacy.id || ref === 'aos-dev:local') { process.stdout.write(legacy.id); process.exit(0); } process.exit(1); }",
+    "  if (strictMissing(ref, images)) { process.stderr.write('Error: No such image: ' + ref + '\\n'); process.exit(1); }",
+    "  const entry = entryFor(ref, images) || legacyEntry();",
+    "  if (fmt.indexOf('.Config') !== -1) { process.stdout.write(JSON.stringify(entry.config)); } else { process.stdout.write(JSON.stringify({ Id: entry.id, Config: entry.config })); }",
+    "  process.exit(0);",
+    "}",
+    "if (cmd === 'image' && argv[1] === 'rm') { if (stateDir) { const images = loadImages(); delete images.tags[argv[2]]; saveImages(images); } process.exit(0); }",
+    "if (cmd === 'tag') { if (process.env.FAKE_DOCKER_TAG_FAIL) { process.stderr.write('Error: tag failed\\n'); process.exit(1); } const images = loadImages(); const e = entryFor(argv[1], images); if (!e) process.exit(1); images.tags[argv[2]] = e; saveImages(images); process.exit(0); }",
+    "if (cmd === 'build') {",
+    "  const chunks = []; for await (const chunk of process.stdin) chunks.push(chunk); const dockerfile = Buffer.concat(chunks).toString('utf8');",
+    "  const labels = {}; let tag = '';",
+    "  for (let i = 1; i < argv.length; i++) { if (argv[i] === '--label') { const kv = argv[++i].split('='); labels[kv[0]] = kv.slice(1).join('='); } else if (argv[i] === '-t' || argv[i] === '--tag') { tag = argv[++i]; } else if (argv[i].startsWith('--label=')) { const kv = argv[i].slice(8).split('='); labels[kv[0]] = kv.slice(1).join('='); } else if (argv[i].startsWith('--tag=')) { tag = argv[i].slice(6); } }",
+    "  if (stateDir) { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(path.join(stateDir, 'last-dockerfile'), dockerfile); fs.writeFileSync(path.join(stateDir, 'build-started'), '1'); }",
+    "  if (process.env.FAKE_DOCKER_BUILD_EXIT0_ON_SIGNAL || (stateDir && fs.existsSync(path.join(stateDir, 'exit0-on-signal')))) { const exit0 = function () { setTimeout(function () { process.exit(0); }, 50); }; process.on('SIGINT', exit0); process.on('SIGTERM', exit0); }",
+    "  if (process.env.FAKE_DOCKER_BUILD_CHILD || (stateDir && fs.existsSync(path.join(stateDir, 'child')))) { const gc = cp.spawn('sleep', ['30']); if (stateDir) fs.writeFileSync(path.join(stateDir, 'grandchild.pid'), String(gc.pid)); }",
+    "  let sleepMs = Number(process.env.FAKE_DOCKER_BUILD_SLEEP_MS || 0); if (!sleepMs && stateDir) { try { sleepMs = Number(fs.readFileSync(path.join(stateDir, 'sleep-ms'), 'utf8')); } catch {} } if (sleepMs > 0) await new Promise(function (r) { setTimeout(r, sleepMs); });",
+    "  if (process.env.FAKE_DOCKER_BUILD_FAIL) process.exit(1);",
+    "  if (stateDir) { let n = 0; try { n = Number(fs.readFileSync(path.join(stateDir, 'counter'), 'utf8')); } catch {} n++; fs.writeFileSync(path.join(stateDir, 'counter'), String(n)); const images = loadImages(); const entry = { id: 'sha256:fake' + n, config: { User: process.env.FAKE_DOCKER_IMAGE_USER || '', Labels: labels } }; images.tags[tag] = entry; images.byId[entry.id] = entry; saveImages(images); }",
+    "  process.exit(0);",
+    "}",
+    "process.exit(0);",
+    "})();",
+    "",
+  ].join("\n"),
 );
 chmodSync(join(binDir, "docker"), 0o755);
 // Captured before the fake docker shadows PATH, for the Docker-backed smoke test below.
@@ -89,9 +122,17 @@ beforeEach(() => {
   delete process.env.FAKE_DOCKER_CONTEXT_HOST;
   delete process.env.DOCKER_CONTEXT;
   delete process.env.FAKE_DOCKER_IMAGE_CONFIG;
+  delete process.env.FAKE_DOCKER_IMAGE_GONE;
+  delete process.env.FAKE_DOCKER_IMAGE_ID;
   delete process.env.FAKE_DOCKER_RM_FAIL;
   delete process.env.FAKE_DOCKER_EXEC_STATUS;
   delete process.env.FAKE_DOCKER_EXEC_SIGNAL;
+  delete process.env.FAKE_DOCKER_STATE;
+  delete process.env.FAKE_DOCKER_BUILD_FAIL;
+  delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
+  delete process.env.FAKE_DOCKER_IMAGE_USER;
+  delete process.env.FAKE_DOCKER_INSPECT_FAIL;
+  delete process.env.FAKE_DOCKER_TAG_FAIL;
 });
 
 describe("removeLaunchContainers", () => {
@@ -781,7 +822,7 @@ describe("login proxy forwarding", () => {
     process.env.FAKE_DOCKER_RECORD_ENV = "1";
     process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
       User: `${hostIds().uid}:${hostIds().gid}`,
-      Labels: { "aos.context-hash": contextHash() },
+      Labels: imageLabels(["claude"]),
     });
     const spec = AGENT_SPECS.find((s) => s.name === "claude");
     assert.ok(spec);
@@ -790,6 +831,7 @@ describe("login proxy forwarding", () => {
     assert.equal(log.includes("proxy.example:8080"), false);
     assert.equal(log.includes("login-secret-should-not-pass"), false);
     assert.match(log, /--entrypoint \/bin\/sh/);
+    assert.ok(log.includes("sha256:fakeimageid"), "login runs the validated image by ID, not the mutable tag");
     assert.match(log, /rm -f/);
     assert.equal(/--env HTTP_PROXY(\s|$)/.test(log), false);
     assert.match(log, /read -r line/);
@@ -801,12 +843,344 @@ describe("login proxy forwarding", () => {
     writeFileSync(paths.secretsEnv, "[claude]\nHTTP_PROXY=http://proxy.example:8080\n", { mode: 0o600 });
     process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
       User: `${hostIds().uid}:${hostIds().gid}`,
-      Labels: { "aos.context-hash": contextHash() },
+      Labels: imageLabels(["claude"]),
     });
     const spec = AGENT_SPECS.find((s) => s.name === "claude");
     assert.ok(spec);
     assert.throws(() => loginAgent(spec, [], paths, { AOS_PIDS_LIMIT: "1" }), /at least 8/);
     assert.equal(existsSync(paths.run), false);
+  });
+});
+
+describe("validated image identity", () => {
+  test("assertImageReady returns the inspected image ID, and login refuses when that ID is gone", () => {
+    const paths = aosPaths(join(base, "login-gone-root"));
+    mkdirSync(paths.secrets, { recursive: true });
+    writeFileSync(paths.secretsEnv, "ANTHROPIC_API_KEY=x\n", { mode: 0o600 });
+    process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
+      User: `${hostIds().uid}:${hostIds().gid}`,
+      Labels: imageLabels(["claude"]),
+    });
+    const spec = agentSpec("claude");
+    assert.equal(assertImageReady(hostIds(), spec).id, "sha256:fakeimageid");
+    process.env.FAKE_DOCKER_IMAGE_GONE = "1";
+    assert.throws(() => loginAgent(spec, [], paths, {}), /no longer available/);
+    assert.ok(!calls().some((line) => line.startsWith("run")), "no docker run started for a vanished image");
+  });
+});
+
+describe("doctor agent rows", () => {
+  const doctorRoot = (name: string, envText: string, settings?: string): { paths: ReturnType<typeof aosPaths>; lines: () => string[] } => {
+    const paths = aosPaths(join(base, name));
+    mkdirSync(paths.secrets, { recursive: true });
+    chmodSync(paths.secrets, 0o700);
+    writeFileSync(paths.secretsEnv, envText, { mode: 0o600 });
+    if (settings !== undefined) {
+      mkdirSync(join(paths.secrets, "agy", "antigravity-cli"), { recursive: true });
+      writeFileSync(join(paths.secrets, "agy", "antigravity-cli", "settings.json"), settings);
+    }
+    process.env.FAKE_DOCKER_IMAGE_CONFIG = JSON.stringify({
+      User: `${hostIds().uid}:${hostIds().gid}`,
+      Labels: imageLabels([...AGENT_NAMES]),
+    });
+    const captured: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => captured.push(args.join(" "));
+    try {
+      runDoctor(paths);
+    } finally {
+      console.log = original;
+    }
+    return { paths, lines: () => captured };
+  };
+
+  const agyLine = (lines: string[]): string => lines.find((line) => /^\S\s+agy\s/.test(line)) ?? "";
+
+  test("agy with only GEMINI_API_KEY (no provider setting) is not ready", () => {
+    const { lines } = doctorRoot("doctor-agy-keyonly", "GEMINI_API_KEY=gk\n");
+    assert.match(agyLine(lines()), /!\s+agy/);
+    assert.match(agyLine(lines()), /modelProvider/);
+  });
+
+  test("agy with only a base URL is not ready", () => {
+    const { lines } = doctorRoot("doctor-agy-baseonly", "GOOGLE_GEMINI_BASE_URL=https://example.invalid\n");
+    assert.match(agyLine(lines()), /!\s+agy/);
+  });
+
+  test("agy with the key and modelProvider gemini is ready, and doctor completes every row", () => {
+    const { lines } = doctorRoot("doctor-agy-ready", "GEMINI_API_KEY=gk\n", JSON.stringify({ modelProvider: "gemini" }));
+    assert.match(agyLine(lines()), /✓\s+agy/);
+    assert.ok(lines().some((line) => line.includes("image") && line.includes("agents claude")), "image row lists agents");
+    assert.ok(lines().some((line) => line.includes("command-code")), "later agent rows still printed");
+  });
+});
+
+describe("image transactions", () => {
+  const copyDockerDir = (name: string): string => {
+    const dir = join(base, name);
+    cpSync(DOCKER_CONTEXT_DIR, dir, { recursive: true });
+    return dir;
+  };
+  const fakeState = (name: string): string => {
+    const dir = join(base, name);
+    mkdirSync(dir, { recursive: true });
+    process.env.FAKE_DOCKER_STATE = dir;
+    process.env.FAKE_DOCKER_IMAGE_USER = `${hostIds().uid}:${hostIds().gid}`;
+    process.env.XDG_CACHE_HOME = join(base, "txn-cache-home");
+    return dir;
+  };
+  const waitFor = async (path: string): Promise<void> => {
+    for (let i = 0; i < 200 && !existsSync(path); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(path), `timed out waiting for ${path}`);
+  };
+
+  test("update builds the new pins and publishes an image + lock that launch accepts", async () => {
+    const state = fakeState("txn-state");
+    const dockerDir = copyDockerDir("txn-docker");
+    const oldVersion = readAgentPins(dockerDir).get("claude")!.version;
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes(`@anthropic-ai/claude-code@${oldVersion}`));
+
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 0);
+
+    const built = readFileSync(join(state, "last-dockerfile"), "utf8");
+    assert.ok(built.includes("@anthropic-ai/claude-code@9.9.9"), "candidate built from the new pins");
+    assert.ok(!built.includes(`@anthropic-ai/claude-code@${oldVersion}`));
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9");
+    const ready = assertImageReady(hostIds(), agentSpec("claude"), dockerDir);
+    assert.equal(ready.id, imageInspection()!.id);
+    assert.notEqual(ready.id, seedId);
+  });
+
+  test("a failed build publishes neither the new pins nor a new image", async () => {
+    const state = fakeState("txn-fail-state");
+    const dockerDir = copyDockerDir("txn-fail-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    process.env.FAKE_DOCKER_BUILD_FAIL = "1";
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), 1);
+    delete process.env.FAKE_DOCKER_BUILD_FAIL;
+    assert.notEqual(readAgentPins(dockerDir).get("claude")!.version, "9.9.9");
+    assert.equal(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
+    assert.ok(state);
+  });
+
+  test("a lock file edited during the build is kept and nothing is published", async () => {
+    const state = fakeState("txn-edit-state");
+    const dockerDir = copyDockerDir("txn-edit-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    rmSync(join(state, "build-started"), { force: true });
+    process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    const pending = buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates });
+    await waitFor(join(state, "build-started"));
+    const edited = JSON.stringify({ claude: { version: "8.8.8" } }, null, 2) + "\n";
+    writeFileSync(join(dockerDir, AGENT_PINS_FILE), edited);
+    await assert.rejects(pending, /changed during the build, so the new image was not published/);
+    delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
+    assert.equal(readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"), edited);
+    assert.equal(imageInspection()!.id, seedId);
+  });
+
+  test("a bad pin update is refused before any build starts", async () => {
+    const state = fakeState("txn-refuse-state");
+    const dockerDir = copyDockerDir("txn-refuse-docker");
+    const before = readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8");
+    await assert.rejects(
+      buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: new Map([["claude", { version: "1.0.0 && x" }]]) }),
+      /Refusing to pin claude/,
+    );
+    assert.equal(readFileSync(join(dockerDir, AGENT_PINS_FILE), "utf8"), before);
+    assert.equal(existsSync(join(state, "last-dockerfile")), false);
+  });
+
+  test("a plain build succeeds with a read-only docker directory (lock lives in per-user cache)", async () => {
+    fakeState("txn-ro-state");
+    const dockerDir = copyDockerDir("txn-ro-docker");
+    chmodSync(dockerDir, 0o555);
+    try {
+      assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    } finally {
+      chmodSync(dockerDir, 0o755);
+    }
+    assert.ok(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id);
+    assert.equal(existsSync(join(dockerDir, ".agents.lock.build.lock")), false);
+  });
+
+  test("a queued plain rebuild from a second checkout keeps the agents a concurrent build just added", async () => {
+    const state = fakeState("txn-queue-state");
+    const dockerDir = copyDockerDir("txn-queue-docker-a");
+    const dockerDirB = copyDockerDir("txn-queue-docker-b");
+    process.env.FAKE_DOCKER_BUILD_SLEEP_MS = "1500";
+    const imageUrl = new URL("../src/image.ts", import.meta.url).href;
+    const dockerUrl = new URL("../src/docker.ts", import.meta.url).href;
+    const script = [
+      `import { buildAgentImage } from ${JSON.stringify(imageUrl)};`,
+      `import { hostIds } from ${JSON.stringify(dockerUrl)};`,
+      `await buildAgentImage(hostIds(), "default,agy", [], { dockerDir: process.env.AOS_TEST_DOCKER_DIR });`,
+    ].join("\n");
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, AOS_TEST_DOCKER_DIR: dockerDir, AOS_ROOT: join(base, "txn-queue-root"), TMPDIR: join(base, "txn-queue-tmp") },
+      stdio: "ignore",
+    });
+    const childExit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+    await waitFor(join(state, "build-started"));
+    // Blocks on the image lock until the child publishes its agy image, then resolves its own
+    // agent list from that image (taken inside the lock), so agy is retained.
+    // The parent builds from a second checkout's pin directory; the same per-user lock (inherited
+    // XDG_CACHE_HOME, despite different AOS_ROOT/TMPDIR/pin dir) serializes it behind the child.
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir: dockerDirB }), 0);
+    delete process.env.FAKE_DOCKER_BUILD_SLEEP_MS;
+    assert.equal(await childExit, 0);
+    assert.ok(readFileSync(join(state, "last-dockerfile"), "utf8").includes("FROM base AS agent-agy"));
+    assert.ok(assertImageReady(hostIds(), agentSpec("agy"), dockerDirB).id);
+  });
+
+  test("a crash between publishing pins and retagging is detected at launch with the rerun hint", async () => {
+    const state = fakeState("txn-crash-state");
+    const dockerDir = copyDockerDir("txn-crash-docker");
+    assert.equal(await buildAgentImage(hostIds(), "default", [], { dockerDir }), 0);
+    const seedId = imageInspection()!.id;
+    const updates = new Map<string, AgentPin>([["claude", { version: "9.9.9" }]]);
+    // Simulate dying after the pin write but before the retag completes.
+    process.env.FAKE_DOCKER_TAG_FAIL = "1";
+    await assert.rejects(buildAgentImage(hostIds(), undefined, [], { dockerDir, pinUpdates: updates }), /could not tag it as aos-dev:local/);
+    delete process.env.FAKE_DOCKER_TAG_FAIL;
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9", "pins were published");
+    assert.equal(imageInspection()!.id, seedId, "image tag still the old image");
+    assert.throws(
+      () => assertImageReady(hostIds(), agentSpec("claude"), dockerDir),
+      /different version of aos's docker\/ directory\. Run "aos image build" again/,
+    );
+    // Documented recovery is a plain rebuild (aos image build): it builds the now-current pins
+    // and publishes a matching pair launch accepts, without changing the published pins. (Rerunning
+    // aos image update would no-op here: the pins are already current, yet the image is not.)
+    assert.equal(await buildAgentImage(hostIds(), undefined, [], { dockerDir }), 0);
+    assert.equal(readAgentPins(dockerDir).get("claude")!.version, "9.9.9", "plain rebuild did not change the published pins");
+    assert.notEqual(assertImageReady(hostIds(), agentSpec("claude"), dockerDir).id, seedId);
+    assert.ok(state);
+  });
+
+  test("CLI cancellation kills the build process group and never publishes, even if the child exits 0", async () => {
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    // Grandchild: the fake build spawns a `sleep` in its process group; a PID-targeted SIGTERM to
+    // the CLI must take the whole group down, not just the fake docker process.
+    {
+      const caseTmp = join(base, "txn-group-child");
+      const state = join(caseTmp, "aos-fake-docker-state");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "sleep-ms"), "30000");
+      writeFileSync(join(state, "child"), "1");
+      const child = spawn(process.execPath, [cliPath, "image", "build"], {
+        env: { ...process.env, TMPDIR: caseTmp, HOME: join(base, "txn-cli-home"), AOS_ROOT: join(base, "txn-group-root-child") },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child.on("close", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await waitFor(join(state, "grandchild.pid"));
+      const grandchildPid = Number(readFileSync(join(state, "grandchild.pid"), "utf8"));
+      child.kill("SIGTERM");
+      let rejectTimer: NodeJS.Timeout | undefined;
+      let result: { code: number | null; signal: NodeJS.Signals | null };
+      try {
+        result = await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            rejectTimer = setTimeout(() => reject(new Error("CLI did not exit after SIGTERM")), 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(rejectTimer);
+      }
+      assert.equal(result.code, 143);
+      for (let i = 0; i < 40; i++) {
+        try {
+          process.kill(grandchildPid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.throws(() => process.kill(grandchildPid, 0), "build grandchild was killed with its group");
+    }
+    // Exit-0-on-signal: the build child exits 0 after the signal; aos must still report the
+    // cancellation and publish nothing.
+    {
+      const caseTmp = join(base, "txn-group-exit0");
+      const state = join(caseTmp, "aos-fake-docker-state");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "sleep-ms"), "30000");
+      writeFileSync(join(state, "exit0-on-signal"), "1");
+      const child = spawn(process.execPath, [cliPath, "image", "build"], {
+        env: { ...process.env, TMPDIR: caseTmp, HOME: join(base, "txn-cli-home"), AOS_ROOT: join(base, "txn-group-root-exit0") },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child.on("close", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await waitFor(join(state, "build-started"));
+      child.kill("SIGTERM");
+      let rejectTimer: NodeJS.Timeout | undefined;
+      let result: { code: number | null; signal: NodeJS.Signals | null };
+      try {
+        result = await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            rejectTimer = setTimeout(() => reject(new Error("CLI did not exit after SIGTERM")), 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(rejectTimer);
+      }
+      assert.equal(result.code, 143);
+      const imagesPath = join(state, "images.json");
+      const tags = existsSync(imagesPath) ? (JSON.parse(readFileSync(imagesPath, "utf8")) as { tags: Record<string, unknown> }).tags : {};
+      assert.equal(tags["aos-dev:local"], undefined, "nothing published after cancellation");
+    }
+  });
+
+  test("SIGINT and SIGTERM to the CLI stop its build child and exit 128+signal", async () => {
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const before = readAgentPins(DOCKER_CONTEXT_DIR).get("claude")!.version;
+    for (const [signal, expected] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
+      // The CLI scrubs its host env, so the fake docker finds its state (and build sleep) via TMPDIR.
+      const caseTmp = join(base, `txn-cli-tmp-${signal}`);
+      const state = join(caseTmp, "aos-fake-docker-state");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "sleep-ms"), "30000");
+      const child = spawn(process.execPath, [cliPath, "image", "build"], {
+        env: { ...process.env, TMPDIR: caseTmp, HOME: join(base, "txn-cli-home"), AOS_ROOT: join(base, `txn-cli-root-${signal}`) },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "";
+      child.stdout?.on("data", (d) => (output += d));
+      child.stderr?.on("data", (d) => (output += d));
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child.on("close", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await waitFor(join(state, "build-started"));
+      child.kill(signal);
+      let rejectTimer: NodeJS.Timeout | undefined;
+      let result: { code: number | null; signal: NodeJS.Signals | null };
+      try {
+        result = await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            rejectTimer = setTimeout(() => reject(new Error(`CLI did not exit after ${signal}: ${output}`)), 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(rejectTimer);
+      }
+      assert.equal(result.code, expected, `${signal}: ${output}`);
+      assert.equal(result.signal, null);
+      assert.equal(readAgentPins(DOCKER_CONTEXT_DIR).get("claude")!.version, before);
+    }
   });
 });
 

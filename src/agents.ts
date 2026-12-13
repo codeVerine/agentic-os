@@ -1,10 +1,16 @@
+import { posix } from "node:path";
 import type { DefaultsFile } from "./defaults.ts";
 import { SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
-import { trustCodexProject } from "./trust.ts";
+import { agy } from "./agents/agy.ts";
+import { claude } from "./agents/claude.ts";
+import { codex } from "./agents/codex.ts";
+import { commandCode } from "./agents/command-code.ts";
+import { opencode } from "./agents/opencode.ts";
+import { pi } from "./agents/pi.ts";
 
-export const AGENT_NAMES = ["claude", "codex", "opencode", "pi"] as const;
-export type AgentName = (typeof AGENT_NAMES)[number];
+/** An agent's name as typed in `aos <agent>`; also its secrets directory, secrets section and branch segment. */
+export type AgentName = string;
 
 /** A directory under secrets/<agent>/ mounted into the container at `sandboxPath`. */
 export interface StateMount {
@@ -12,10 +18,60 @@ export interface StateMount {
   readonly sandboxPath: string;
 }
 
+export interface ArchiveArtifact {
+  readonly url: string;
+  readonly sha512: string;
+}
+export interface NpmPin {
+  readonly version: string;
+}
+export interface ArchivePin {
+  readonly version: string;
+  readonly artifacts: { readonly amd64: ArchiveArtifact; readonly arm64: ArchiveArtifact };
+}
+export type AgentPin = NpmPin | ArchivePin;
+
+export type AgentInstall =
+  | { readonly kind: "npm"; readonly package: string }
+  | {
+      readonly kind: "archive";
+      /** File inside the .tar.gz that is the agent's executable. */
+      readonly member: string;
+      /** The newest release for both architectures, or undefined when it cannot be found. */
+      readonly latest: (fetchText: (url: string) => string | undefined) => ArchivePin | undefined;
+    };
+
+export interface AgentImage {
+  /** Built into the image when `aos image build` has no --agents and no earlier image to copy the list from. */
+  readonly default: boolean;
+  readonly install: AgentInstall;
+  /** ENV entries the image sets for this agent, such as switching off its own update check. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Files from docker/ copied to /usr/local/lib/aos/ in the image. */
+  readonly files: readonly string[];
+  /** Single-line shell commands run as root in the final image after the agent is installed. */
+  readonly rootSetup: readonly string[];
+}
+
+export interface AgentResume {
+  /** Whether the agent's own args ask it to resume or continue a prior conversation. */
+  readonly detect: (args: readonly string[]) => boolean;
+  /** The session id named on the args, if any. */
+  readonly explicitSessionId: (args: readonly string[]) => string | undefined;
+  /**
+   * The host-side trace (a directory name or a recorded cwd) of the container directory a session ran in.
+   * Absent when the agent keeps no reliable per-session index on the host.
+   */
+  readonly sessionContainerDir?: (agentStateDir: string, sessionId: string) => Promise<string | undefined>;
+}
+
 export interface AgentSpec {
   readonly name: AgentName;
   /** Executable of the agent CLI inside the aos-dev image. */
   readonly command: string;
+  /** Args put before the user's args on `aos <agent>` launches only. */
+  readonly launchArgs: readonly string[];
+  readonly image: AgentImage;
   readonly stateMounts: readonly StateMount[];
   /**
    * Sandbox directories inside the shared state that hold per-process runtime
@@ -47,120 +103,92 @@ export interface AgentSpec {
   /** Appended to loginCommand when `aos secrets login` gets no extra args. */
   readonly loginDefaultArgs: readonly string[];
   readonly loginHint: string;
+  readonly resume: AgentResume;
 }
 
-const ANTHROPIC_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"];
-const OPENAI_KEYS = ["OPENAI_API_KEY", "OPENAI_BASE_URL"];
-const ROUTER_KEYS = ["OPENROUTER_API_KEY", "OPENCODE_API_KEY", "AI_GATEWAY_API_KEY"];
-const OTHER_PROVIDER_KEYS = [
-  "CEREBRAS_API_KEY",
-  "DEEPSEEK_API_KEY",
-  "FIREWORKS_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_GENERATIVE_AI_API_KEY",
-  "GROQ_API_KEY",
-  "HF_TOKEN",
-  "KIMI_API_KEY",
-  "MISTRAL_API_KEY",
-  "MOONSHOT_API_KEY",
-  "NVIDIA_API_KEY",
-  "TOGETHER_API_KEY",
-  "XAI_API_KEY",
-  "ZAI_API_KEY",
-];
+const NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+const COMMAND_RE = /^[a-z][a-z0-9-]*$/;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_VALUE_RE = /^[A-Za-z0-9_.:/=,+-]*$/;
+const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const PACKAGE_RE = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const MEMBER_RE = /^[A-Za-z0-9._-]+$/;
 
-export const AGENTS: Readonly<Record<AgentName, AgentSpec>> = {
-  claude: {
-    name: "claude",
-    command: "claude",
-    stateMounts: [{ subdir: "", sandboxPath: `${SANDBOX_HOME}/.claude` }],
-    launchScopedDirs: [],
-    // Without CLAUDE_CONFIG_DIR, Claude Code keeps .claude.json in $HOME, outside the mount.
-    configEnv: { CLAUDE_CONFIG_DIR: `${SANDBOX_HOME}/.claude` },
-    // Claude Code asks "Do you trust this folder?" for every new project directory. This
-    // variable, which Claude Code sets for its own sandboxed runners, marks the workspace
-    // trusted. The image and every project mount are already the sandbox.
-    launchEnv: { CLAUDE_CODE_SANDBOXED: "1" },
-    autonomyDefaults: [
-      {
-        file: "settings.json",
-        values: { permissions: { defaultMode: "bypassPermissions" }, skipDangerousModePermissionPrompt: true },
-      },
-    ],
-    envKeys: [...ANTHROPIC_KEYS, "CLAUDE_CODE_OAUTH_TOKEN"],
-    loginFiles: [".credentials.json"],
-    loginCommand: ["auth", "login"],
-    loginDefaultArgs: [],
-    loginHint: "Open the printed URL on the Mac, sign in with the Claude subscription, and paste the code back here.",
-  },
-  codex: {
-    name: "codex",
-    command: "codex",
-    stateMounts: [{ subdir: "", sandboxPath: `${SANDBOX_HOME}/.codex` }],
-    // Codex's shared background server keeps its pid files here and a symlink to
-    // its socket in the container's /tmp; neither is meaningful to another container.
-    launchScopedDirs: [`${SANDBOX_HOME}/.codex/app-server-daemon`, `${SANDBOX_HOME}/.codex/app-server-control`],
-    configEnv: { CODEX_HOME: `${SANDBOX_HOME}/.codex` },
-    // Codex refreshes its rotating ChatGPT tokens under an in-process lock only;
-    // this local server serializes refreshes across containers (docker/codex-refresh.mjs).
-    launchSetup: "node /usr/local/lib/aos/codex-refresh.mjs",
-    launchEnv: { CODEX_REFRESH_TOKEN_URL_OVERRIDE: "http://127.0.0.1:48123/oauth/token" },
-    trustProject: trustCodexProject,
-    autonomyDefaults: [],
-    envKeys: [...OPENAI_KEYS, "CODEX_API_KEY", "OPENROUTER_API_KEY"],
-    loginFiles: ["auth.json"],
-    loginCommand: ["login"],
-    loginDefaultArgs: ["--device-auth"],
-    loginHint:
-      "Open the printed URL on the Mac and enter the code to sign in with the ChatGPT (Codex) subscription.",
-  },
-  opencode: {
-    name: "opencode",
-    command: "opencode",
-    stateMounts: [
-      { subdir: "data", sandboxPath: `${SANDBOX_HOME}/.local/share/opencode` },
-      { subdir: "config", sandboxPath: `${SANDBOX_HOME}/.config/opencode` },
-      { subdir: "state", sandboxPath: `${SANDBOX_HOME}/.local/state/opencode` },
-    ],
-    launchScopedDirs: [],
-    configEnv: {},
-    launchEnv: {},
-    // OpenCode merges config.json, then opencode.json, then opencode.jsonc from its config
-    // directory, later files winning. aos owns config.json, so the user's own opencode.json(c) overrides it.
-    autonomyDefaults: [{ file: "config/config.json", values: { permission: { "*": "allow" } } }],
-    envKeys: [...ANTHROPIC_KEYS, ...OPENAI_KEYS, ...ROUTER_KEYS, ...OTHER_PROVIDER_KEYS],
-    loginFiles: ["data/auth.json"],
-    loginCommand: ["auth", "login"],
-    loginDefaultArgs: [],
-    loginHint: "Pick the provider (OpenCode Zen or Go for the OpenCode subscription) and follow its prompts.",
-  },
-  pi: {
-    name: "pi",
-    command: "pi",
-    stateMounts: [{ subdir: "", sandboxPath: `${SANDBOX_HOME}/.pi/agent` }],
-    launchScopedDirs: [],
-    configEnv: { PI_CODING_AGENT_DIR: `${SANDBOX_HOME}/.pi/agent` },
-    launchEnv: {},
-    // Pi runs tools without asking. Its one prompt is "Trust project folder?", shown when a
-    // project has .pi settings, extensions or skills; "always" loads them without asking.
-    autonomyDefaults: [{ file: "settings.json", values: { defaultProjectTrust: "always" } }],
-    envKeys: [...ANTHROPIC_KEYS, "ANTHROPIC_OAUTH_TOKEN", ...OPENAI_KEYS, ...ROUTER_KEYS, ...OTHER_PROVIDER_KEYS],
-    loginFiles: ["auth.json"],
-    loginCommand: [],
-    loginDefaultArgs: [],
-    loginHint: "Pi logs in from its own interface: type /login, pick the provider, and follow its prompts. Quit with Ctrl+C twice.",
-  },
-};
+/** Names that are aos commands, so no agent may use them. Keep in step with the `switch` in src/cli.ts. */
+export const RESERVED_AGENT_NAMES: readonly string[] = ["doctor", "github", "guard", "help", "image", "init", "secrets", "treehouse", "worktree"];
 
-export const AGENT_SPECS: readonly AgentSpec[] = AGENT_NAMES.map((name) => AGENTS[name]);
+/** Every agent aos knows, in the order help text, doctor and the image list them. */
+export const AGENT_SPECS: readonly AgentSpec[] = [claude, codex, opencode, pi, commandCode, agy];
+assertValidAgentSpecs(AGENT_SPECS);
 
-export function isAgentName(value: string): value is AgentName {
-  return (AGENT_NAMES as readonly string[]).includes(value);
+export const AGENT_NAMES: readonly AgentName[] = AGENT_SPECS.map((spec) => spec.name);
+
+export function isAgentName(value: string): boolean {
+  return AGENT_NAMES.includes(value);
 }
 
 export function agentSpec(name: string): AgentSpec {
-  if (!isAgentName(name)) {
-    throw new AosError(`Unknown agent "${name}". Expected one of: ${AGENT_NAMES.join(", ")}.`);
+  const spec = AGENT_SPECS.find((candidate) => candidate.name === name);
+  if (!spec) throw new AosError(`Unknown agent "${name}". Expected one of: ${AGENT_NAMES.join(", ")}.`);
+  return spec;
+}
+
+function segmentsOk(path: string): boolean {
+  return path.split("/").every((seg) => SEGMENT_RE.test(seg) && seg !== "." && seg !== "..");
+}
+
+/**
+ * Validates every spec value that reaches the generated Dockerfile or a host write, so a spec
+ * cannot change the Dockerfile's structure or make aos write through an agent-swappable folder.
+ * Throws AosError with the agent name and the rule for the first violation.
+ */
+export function assertValidAgentSpecs(specs: readonly AgentSpec[]): void {
+  const names = new Set<string>();
+  const commands = new Set<string>();
+  for (const spec of specs) {
+    const fail = (rule: string): never => {
+      throw new AosError(`Agent "${spec.name}": ${rule}`);
+    };
+    if (!NAME_RE.test(spec.name) || spec.name.length > 32) fail(`name "${spec.name}" must match ${NAME_RE} and be at most 32 characters`);
+    if (names.has(spec.name)) fail(`duplicate agent name "${spec.name}"`);
+    names.add(spec.name);
+    if (commands.has(spec.command)) fail(`duplicate command "${spec.command}"`);
+    commands.add(spec.command);
+    if (RESERVED_AGENT_NAMES.includes(spec.name)) fail(`name "${spec.name}" is reserved for an aos command`);
+    if (!COMMAND_RE.test(spec.command)) fail(`command "${spec.command}" must match ${COMMAND_RE}`);
+    for (const key of [...spec.envKeys, ...Object.keys(spec.configEnv), ...Object.keys(spec.launchEnv), ...Object.keys(spec.image.env)]) {
+      if (!ENV_KEY_RE.test(key)) fail(`env key "${key}" must match ${ENV_KEY_RE}`);
+    }
+    for (const [key, value] of Object.entries(spec.image.env)) {
+      if (!ENV_VALUE_RE.test(value)) fail(`image env ${key} value "${value}" must match ${ENV_VALUE_RE}`);
+    }
+    const homePrefix = `${SANDBOX_HOME}/`;
+    for (const mount of spec.stateMounts) {
+      if (!mount.sandboxPath.startsWith(homePrefix) || !segmentsOk(mount.sandboxPath.slice(homePrefix.length))) {
+        fail(`state mount "${mount.sandboxPath}" must be under ${homePrefix} with plain path segments`);
+      }
+      if (mount.subdir !== "" && !segmentsOk(mount.subdir)) fail(`state mount subdir "${mount.subdir}" must have plain path segments`);
+    }
+    for (const defaults of spec.autonomyDefaults) {
+      const dir = posix.dirname(defaults.file);
+      const dirKey = dir === "." ? "" : dir;
+      const bad =
+        defaults.file.startsWith("/") ||
+        defaults.file.split("/").some((seg) => seg === "." || seg === "..") ||
+        !spec.stateMounts.some((mount) => mount.subdir === dirKey);
+      if (bad) fail(`autonomy file "${defaults.file}" must sit directly in one of its state mount roots`);
+    }
+    if (spec.loginFiles.length === 0) fail(`loginFiles must not be empty`);
+    if (spec.image.install.kind === "npm") {
+      if (!PACKAGE_RE.test(spec.image.install.package)) fail(`package "${spec.image.install.package}" is not a plain npm package name`);
+    } else if (!MEMBER_RE.test(spec.image.install.member)) {
+      fail(`archive member "${spec.image.install.member}" must be a plain file name`);
+    }
+    for (const file of spec.image.files) {
+      if (!MEMBER_RE.test(file)) fail(`image file "${file}" must be a plain file name`);
+    }
+    for (const line of spec.image.rootSetup) {
+      if (line.includes("\n") || line.includes("\r")) fail(`root setup line must be a single line`);
+    }
   }
-  return AGENTS[name];
 }

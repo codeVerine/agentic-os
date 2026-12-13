@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { AGENTS } from "../src/agents.ts";
+import { agentSpec } from "../src/agents.ts";
 import {
   ENV_TEMPLATE,
   ensureAgentStateDirs,
@@ -107,17 +108,29 @@ describe("secrets files", () => {
   });
 
   test("agent state directories are created private, including subdirectories", () => {
-    const agentDir = ensureAgentStateDirs(dir, AGENTS.opencode);
+    const agentDir = ensureAgentStateDirs(dir, agentSpec("opencode"));
     assert.equal(fileMode(agentDir), 0o700);
     for (const sub of ["data", "config", "state"]) assert.equal(fileMode(join(agentDir, sub)), 0o700);
   });
 
+  test("a login file that is a fifo or a symlink counts as missing, without blocking or following it", () => {
+    const agentDir = ensureAgentStateDirs(dir, agentSpec("pi"));
+    execFileSync("mkfifo", [join(agentDir, "auth.json")]);
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), ["auth.json"]);
+    rmSync(join(agentDir, "auth.json"));
+    const target = join(dir, "outside-auth.json");
+    writeFileSync(target, `{"token":"outside"}`);
+    symlinkSync(target, join(agentDir, "auth.json"));
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), ["auth.json"]);
+    rmSync(join(agentDir, "auth.json"));
+  });
+
   test("a login file only counts once it holds credentials", () => {
-    const agentDir = ensureAgentStateDirs(dir, AGENTS.pi);
-    assert.deepEqual(missingLoginFiles(AGENTS.pi, agentDir), ["auth.json"]);
+    const agentDir = ensureAgentStateDirs(dir, agentSpec("pi"));
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), ["auth.json"]);
     writeFileSync(join(agentDir, "auth.json"), "{}");
-    assert.deepEqual(missingLoginFiles(AGENTS.pi, agentDir), ["auth.json"]);
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), ["auth.json"]);
     writeFileSync(join(agentDir, "auth.json"), `{"openrouter":{"type":"api_key"}}`);
-    assert.deepEqual(missingLoginFiles(AGENTS.pi, agentDir), []);
+    assert.deepEqual(missingLoginFiles(agentSpec("pi"), agentDir), []);
   });
 });
