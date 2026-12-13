@@ -125,7 +125,8 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
 - **Host import is one-way.** `aos host import` reads the Mac's agent config and writes copies into
   `secrets/<agent>/`. It never writes to the Mac's agent directories, and nothing in a container can reach them.
   Writes into agent state happen inside a throwaway container (no network, cap-drop ALL,
-  no-new-privileges, the Mac UID) that mounts a host-staged private temp directory read-only and the agent state
+  no-new-privileges, the Mac UID) that mounts a staging directory under `AOS_ROOT/import-staging` (0700, never
+  mounted by any session, link- and overlap-checked) read-only and the agent state
   directory read-write; its writer creates directories one component at a time with `lstat` checks, validates
   every target before the first write, and refuses a symlinked target, so a symlink planted by an agent can only
   redirect the container inside its own mounts, never the host. The host process itself only reads vetted Mac

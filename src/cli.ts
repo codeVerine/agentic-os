@@ -79,15 +79,10 @@ async function main(argv: readonly string[]): Promise<number> {
     return launchAgent(agentSpec(command), rest, { paths, cwd: process.cwd(), hostEnv });
   }
   switch (command) {
-    case "init": {
+    case "init":
       initRoot(paths);
-      if (!process.stdin.isTTY || !process.stderr.isTTY) {
-        console.log('\nRun "aos host import" in a terminal to reuse the agents installed on this Mac.');
-        return 0;
-      }
-      console.log("\naos can reuse the agents installed on this Mac: their versions, settings, MCP servers, skills and instructions.");
-      return runHostImport({ ...hostImportDeps(paths, hostEnv), specs: AGENT_SPECS });
-    }
+      console.log('Run "aos image build" first, then "aos host import" to reuse the agents installed on this Mac.');
+      return 0;
     case "host": {
       const [sub, ...names] = rest;
       if (sub !== "import") throw new AosError("Usage: aos host import [agent ...]");

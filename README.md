@@ -184,11 +184,12 @@ stdout or stderr is not a terminal.
 
 ## Reuse the agents on this Mac
 
-`aos init` offers to reuse the agents installed on this Mac, and `aos host import [agent ...]` does the same later.
+`aos host import [agent ...]` reuses the agents installed on this Mac. Run it after `aos image build` (the
+copy step writes through a short-lived container from that image); `aos init` prints this reminder.
 For each agent (claude, codex, opencode and pi) aos shows a plan and asks before it copies or changes anything.
 Every question defaults to No, and nothing is asked or copied without a terminal. The plan and the questions are
 shown on stderr, so both the terminal that asks the questions and the one that shows the plan must be present;
-`aos host import` refuses to run otherwise, and `aos init` without one just prints the hint.
+`aos host import` refuses to run otherwise.
 
 
 - Pin the agent CLI in the image to the version on this Mac, when that version is published on npm. The pin lives
@@ -235,7 +236,7 @@ With Docker engines other than Docker Desktop (for example Colima), a server on 
 
 | Command | What it does |
 | --- | --- |
-| `aos init` | Creates `AOS_ROOT` with an optional `projects/`, `secrets/` (0700), `secrets/env` (0600) and one login directory per agent, then offers to reuse the agents on this Mac. Safe to re-run; it resets the secrets permissions. |
+| `aos init` | Creates `AOS_ROOT` with an optional `projects/`, `secrets/` (0700), `secrets/env` (0600) and one login directory per agent. Safe to re-run; it resets the secrets permissions. |
 | `aos host import [agent ...]` | Offers to pin each agent to the version on this Mac and copy its Mac config into `secrets/<agent>/` (login files only after a separate question). See "Reuse the agents on this Mac". |
 | `aos doctor [--clean]` | Checks that Docker is reachable (including Docker Desktop's `~/.docker/run/docker.sock`), that `aos-dev:local` exists, matches your UID/GID and was built from this version of `docker/`, that `secrets/env` parses, whether GitHub access is configured and its key is usable, that `treehouse` is available (vendored `AOS_ROOT/bin/`, `AOS_TREEHOUSE_CMD` or `PATH`) and meets the minimum version, and which agents have a saved login or keys. It also reports stopped `aos-dev` containers left behind by sessions that could not clean up after themselves (for example after a `SIGKILL`, or a Docker restart, which shows as `Exited (255)`), and `aos doctor --clean` removes them. It only touches stopped containers that aos launched (labelled `aos.launch`) or old `sandcastle-*` containers from `aos-dev:local`, never a running session. |
 | `aos image build [--agents=<list>] [docker build args]` | Builds `aos-dev:local` from the generated Dockerfile (from `docker/Dockerfile.template` and `docker/agents.lock.json`) with `AGENT_UID`/`AGENT_GID` set to your Mac user, and labels it with a hash of the generated Dockerfile and `docker/` (except the lock file) and with its agent list. Launches, logins and `aos doctor` refuse an image whose labels do not match the installed aos, so rebuild after upgrading aos. |

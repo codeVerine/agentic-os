@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import { AGENT_SPECS, type AgentPin, type AgentSpec } from "../src/agents.ts";
 import { DOCKER_CONTEXT_DIR } from "../src/docker.ts";
@@ -11,13 +12,15 @@ import {
   assertSafeTarget,
   dropKeys,
   formatAgentPlan,
-  mergePins,
+  assertStagingRootSafe,
   mountsIncludeAgent,
   parseHostVersion,
   planAgentImport,
   rewriteForContainer,
   runHostImport,
   stageImportFiles,
+  sweepStaleStages,
+  withStagedImport,
   stripJsonc,
   MAX_FILE_BYTES,
   type HostImportOptions,
@@ -43,13 +46,15 @@ function specByName(name: string): AgentSpec {
 
 /** Runs the real container writer script on the host against a fake state tree. */
 function runWriter(files: readonly import("../src/hostImport.ts").PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): { written: number; backedUp: number } {
-  const stagedDir = stageImportFiles(files, backupRel);
+  const stagingRoot = mkdtempSync(join(base, "staging-"));
+  const stagedDir = stageImportFiles(files, backupRel, stagingRoot);
   try {
     const result = spawnSync(process.execPath, [join(stagedDir, "writer.mjs"), stagedDir, stateDir], { encoding: "utf8" });
     if (result.status !== 0) throw new Error((result.stderr || result.stdout).trim());
     return JSON.parse(result.stdout.trim().split("\n").pop()!) as { written: number; backedUp: number };
   } finally {
     rmSync(stagedDir, { recursive: true, force: true });
+    rmSync(stagingRoot, { recursive: true, force: true });
   }
 }
 
@@ -148,6 +153,19 @@ describe("rewriteForContainer", () => {
     const crlf = 'note = """http://local\\ \r\n  host:8317"""\n';
     const crlfResult = rewriteForContainer(crlf, [], "/Users/u", "toml");
     assert.ok(crlfResult.changes.some((c) => c.includes("multiline string for note")));
+  });
+
+  test("an absolute non-interpreter executable still rewrites later path arguments", () => {
+    const rewrites = [{ from: "/Users/u/.claude", to: "/home/agent/.claude" }];
+    assert.equal(
+      rewriteForContainer("/usr/bin/test -f /Users/u/.claude/hooks/flag", rewrites, "/Users/u").text,
+      "/usr/bin/test -f /home/agent/.claude/hooks/flag",
+    );
+    const json = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: "/bin/bash http://localhost:9/x | tee /Users/u/.claude/hooks/y" }] }] } });
+    const result = rewriteForContainer(json, rewrites, "/Users/u", "json");
+    const parsed = JSON.parse(result.text) as { hooks: Record<string, { hooks: { command: string }[] }[]> };
+    assert.equal(parsed.hooks.PreToolUse![0]!.hooks[0]!.command, "/bin/bash http://localhost:9/x | tee /Users/u/.claude/hooks/y");
+    assert.ok(result.changes.some((c) => c.includes("shell syntax")));
   });
 
   test("mountsIncludeAgent matches the agent tree and its subdirectories only", () => {
@@ -367,6 +385,7 @@ describe("planAgentImport and the container writer", () => {
       chmodSync(agentDir, 0o700);
     }
     assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"a":1}');
+    assert.ok(!readdirSync(agentDir).some((n) => n.includes(".tmp")), "no partial temp file is left behind");
   });
 
   test("an existing backup slot stops the writer before any write", () => {
@@ -468,6 +487,64 @@ describe("formatAgentPlan", () => {
   });
 });
 
+describe("staging root safety", () => {
+  test("an overlap with a mount source is refused", () => {
+    const root = join(base, "stage-overlap");
+    mkdirSync(join(root, "secrets"), { recursive: true });
+    const paths = { ...aosPaths(root), projects: join(root, "import-staging", "proj") };
+    assert.throws(() => assertStagingRootSafe(paths), /staging.*overlaps/);
+  });
+
+  test("a symlinked staging root is refused", () => {
+    const root = join(base, "stage-link");
+    mkdirSync(join(root, "secrets"), { recursive: true });
+    const outside = join(base, "stage-link-outside");
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(root, "import-staging"), "dir");
+    assert.throws(() => assertStagingRootSafe(aosPaths(root)), /symlink/);
+  });
+
+  test("stale stage directories are swept, fresh ones kept", () => {
+    const stagingRoot = join(base, "stage-sweep");
+    mkdirSync(join(stagingRoot, "stage-old"), { recursive: true });
+    mkdirSync(join(stagingRoot, "stage-fresh"), { recursive: true });
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    utimesSync(join(stagingRoot, "stage-old"), twoHoursAgo, twoHoursAgo);
+    sweepStaleStages(stagingRoot);
+    assert.equal(existsSync(join(stagingRoot, "stage-old")), false);
+    assert.equal(existsSync(join(stagingRoot, "stage-fresh")), true);
+  });
+
+  test("SIGINT removes the staged directory through the exit cleanup", async () => {
+    const stagingRoot = join(base, "stage-int");
+    mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+    const srcPath = fileURLToPath(new URL("../src/hostImport.ts", import.meta.url));
+    const script = [
+      `import { withStagedImport } from "file://${srcPath}";`,
+      `const file = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("hi"), executable: false };`,
+      `await withStagedImport([file], ".aos-backup/test", ${JSON.stringify(stagingRoot)}, async (dir) => {`,
+      `  console.log(dir);`,
+      `  await new Promise((r) => setTimeout(r, 60000));`,
+      `});`,
+    ].join("\n");
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    const stagedDir = await new Promise<string>((resolve, reject) => {
+      let buffer = "";
+      child.stdout.on("data", (chunk) => {
+        buffer += chunk.toString();
+        const line = buffer.split("\n").find(Boolean);
+        if (line !== undefined) resolve(line.trim());
+      });
+      child.on("error", reject);
+      setTimeout(() => reject(new Error("child did not report a stage dir")), 10_000);
+    });
+    assert.equal(existsSync(stagedDir), true);
+    child.kill("SIGINT");
+    await new Promise((resolve) => child.on("exit", resolve));
+    assert.equal(existsSync(stagedDir), false);
+  });
+});
+
 describe("registry hostReuse data", () => {
   test("targets sit under state mounts, rewrites land on sandbox paths, version command matches", () => {
     const { host } = fakeHome("registry");
@@ -486,19 +563,6 @@ describe("registry hostReuse data", () => {
   });
 });
 
-describe("mergePins", () => {
-  test("disjoint updates both survive alongside existing pins", () => {
-    const current = new Map<string, AgentPin>([
-      ["claude", { version: "1.0.0" }],
-      ["pi", { version: "1.0.0" }],
-    ]);
-    const merged = mergePins(current, new Map([["claude", { version: "2.0.0" }]]));
-    const again = mergePins(merged, new Map([["pi", { version: "3.0.0" }]]));
-    assert.equal(again.get("claude")!.version, "2.0.0");
-    assert.equal(again.get("pi")!.version, "3.0.0");
-  });
-});
-
 describe("runHostImport", () => {
   function setup(name: string, answers: boolean[]) {
     const { home, host, paths } = fakeHome(name);
@@ -512,7 +576,6 @@ describe("runHostImport", () => {
     writeFileSync(join(piDir, "auth.json"), '{"token":"pi"}');
     const questions: string[] = [];
     const logs: string[] = [];
-    const pinOnlyBatches: [string, string][][] = [];
     const rebuildBatches: [string, string][][] = [];
     const queue = [...answers];
     const options: HostImportOptions = {
@@ -551,9 +614,6 @@ describe("runHostImport", () => {
         rebuildBatches.push([...updates.entries()].map(([n, p]) => [n, p.version] as [string, string]).sort());
         return 7;
       },
-      pinOnly: (updates) => {
-        pinOnlyBatches.push([...updates.entries()].map(([n, p]) => [n, p.version] as [string, string]).sort());
-      },
       currentPins: () =>
         new Map<string, AgentPin>([
           ["claude", { version: "2.1.283" }],
@@ -562,7 +622,7 @@ describe("runHostImport", () => {
       now: () => new Date(2026, 0, 2, 3, 4, 5),
       log: (line) => logs.push(line),
     };
-    return { home, paths, questions, logs, pinOnlyBatches, rebuildBatches, options, agentDir: (n: string) => join(paths.secrets, n) };
+    return { home, paths, questions, logs, rebuildBatches, options, agentDir: (n: string) => join(paths.secrets, n) };
   }
 
   test("all No copies nothing, creates no agent directory, and pins nothing", async () => {
@@ -571,7 +631,6 @@ describe("runHostImport", () => {
     assert.equal(status, 0);
     assert.equal(existsSync(join(ctx.agentDir("claude"), "settings.json")), false);
     assert.equal(existsSync(ctx.agentDir("claude")), false);
-    assert.deepEqual(ctx.pinOnlyBatches, []);
     assert.deepEqual(ctx.rebuildBatches, []);
     assert.ok(ctx.questions.some((q) => q.includes("login files") && q.includes("refresh token")));
   });
@@ -597,17 +656,23 @@ describe("runHostImport", () => {
         ["pi", "8.8.8"],
       ],
     ]);
-    assert.deepEqual(ctx.pinOnlyBatches, []);
     assert.ok(ctx.questions[0]!.startsWith("Pin claude to 9.9.9"));
   });
 
-  test("version Yes with no image built pins only, in one batch", async () => {
-    const ctx = setup("run-pinonly", [true, false, false, false, false, false]);
+  test("with no built image, copies are skipped with a hint and pins still rebuild", async () => {
+    const ctx = setup("run-noimage", [true, true]);
     ctx.options = { ...ctx.options, imageBuilt: () => false };
     const status = await runHostImport(ctx.options);
-    assert.equal(status, 0);
-    assert.deepEqual(ctx.pinOnlyBatches, [[["claude", "9.9.9"]]]);
-    assert.deepEqual(ctx.rebuildBatches, []);
+    assert.equal(status, 7);
+    assert.deepEqual(ctx.rebuildBatches, [
+      [
+        ["claude", "9.9.9"],
+        ["pi", "8.8.8"],
+      ],
+    ]);
+    assert.equal(existsSync(join(ctx.agentDir("claude"), "settings.json")), false);
+    assert.equal(ctx.questions.length, 2);
+    assert.ok(ctx.logs.some((l) => l.includes("image is not built yet")));
   });
 
   test("npmHasVersion false means the pin question is never asked", async () => {

@@ -16,16 +16,17 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import type { AgentPin, AgentSpec } from "./agents.ts";
-import { DOCKER_CONTEXT_DIR, IMAGE, LAUNCH_LABEL, dockerSelectionArgs, dockerSync, imageConfig, hostIds, acquireImageBuildLock, releaseImageBuildLock } from "./docker.ts";
-import { PROXY_ENV_NAMES } from "./container.ts";
+import { DOCKER_CONTEXT_DIR, LAUNCH_LABEL, dockerSelectionArgs, dockerSync, imageConfig, hostIds } from "./docker.ts";
+import { PROXY_ENV_NAMES, mountSpec } from "./container.ts";
+import { cleanupOnExit } from "./exit.ts";
 import { AosError } from "./errors.ts";
 import type { HostContext, HostItem, HostPathRewrite } from "./hostReuseSpec.ts";
 import { hostToolEnv } from "./hostenv.ts";
-import { buildAgentImage } from "./image.ts";
-import { confirmPrompt, npmLookupEnv, readAgentPins, writeAgentPins } from "./imageUpdate.ts";
+import { assertImageReady, buildAgentImage } from "./image.ts";
+import { confirmPrompt, npmLookupEnv, readAgentPins } from "./imageUpdate.ts";
 import { assertInitialised, canonicalPath, type AosPaths } from "./paths.ts";
 
 export const CONTAINER_HOST = "host.docker.internal";
@@ -92,7 +93,6 @@ export interface HostImportOptions {
   /** Stages the files host-side and writes them into agent state (in a throwaway container). */
   readonly writeFiles: (files: readonly PlannedFile[], agentDir: string, backupDirRel: string) => Promise<{ written: number; backedUp: number }>;
   readonly pinAndRebuild: (updates: ReadonlyMap<string, AgentPin>) => Promise<number>;
-  readonly pinOnly: (updates: ReadonlyMap<string, AgentPin>) => void;
   readonly currentPins: () => ReadonlyMap<string, AgentPin>;
   readonly now: () => Date;
   readonly log: (line: string) => void;
@@ -260,6 +260,12 @@ function commandExecutableIndex(tokens: readonly CommandToken[]): number {
     return j < tokens.length ? j : i;
   }
   if (COMMAND_INTERPRETERS.has(base) || !first.includes("/")) return i;
+  if (first.startsWith("/")) {
+    const next = tokens[i + 1];
+    if (next !== undefined && (next.text.startsWith("-") || next.text.startsWith("/") || next.text.startsWith('"') || next.text.startsWith("'") || next.text.includes("/"))) {
+      return i;
+    }
+  }
   return -1;
 }
 
@@ -395,6 +401,26 @@ function walkJsonStrings(
   return { value, changed: false };
 }
 
+/**
+ * Rewrites one decoded config string. A command using shell syntax is left
+ * byte-for-byte unchanged (before any URL rewriting) with a warning, so the
+ * warning covers the whole value.
+ */
+function rewriteConfigString(
+  value: string,
+  rewrites: readonly HostPathRewrite[],
+  addChange: (line: string) => void,
+  keyPath: readonly string[],
+): string {
+  if (tokenizeCommand(value).shellSyntax && rewrites.some((r) => value.includes(normalizePrefix(r.from)))) {
+    addChange(
+      `left a command with shell syntax unchanged${keyPath.length > 0 ? ` for ${keyPath.join(".")}` : ""}; rewrite its paths by hand`,
+    );
+    return value;
+  }
+  return rewritePaths(rewriteUrls(value, addChange), rewrites, addChange, keyPath);
+}
+
 export function rewriteForContainer(
   text: string,
   rewrites: readonly HostPathRewrite[],
@@ -418,7 +444,7 @@ export function rewriteForContainer(
       throw new AosError("not valid JSON");
     }
     const walked = walkJsonStrings(parsed, (value, keyPath) => {
-      const out = rewritePaths(rewriteUrls(value, addChange), rewrites, addChange, keyPath);
+      const out = rewriteConfigString(value, rewrites, addChange, keyPath);
       collectHostPaths(out, hostHome, hostPaths);
       return out;
     });
@@ -583,7 +609,7 @@ function rewriteTomlStrings(
   let out = "";
   let i = 0;
   const rewriteValue = (decoded: string, keyName: string | undefined) =>
-    rewritePaths(rewriteUrls(decoded, addChange), rewrites, addChange, keyName !== undefined ? [keyName] : []);
+    rewriteConfigString(decoded, rewrites, addChange, keyName !== undefined ? [keyName] : []);
   while (i < text.length) {
     const triple = text.slice(i, i + 3);
     if (triple === '"""' || triple === "'''") {
@@ -1265,7 +1291,7 @@ export function ensureDirInside(root: string, dir: string): void {
  * the writer validates the whole batch before writing anything.
  */
 export const CONTAINER_WRITER_SCRIPT = `
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 const stagedDir = process.argv[2];
@@ -1285,6 +1311,22 @@ function readNoFollow(path) {
 function fixMode(path, mode) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try { fchmodSync(fd, mode); } finally { closeSync(fd); }
+}
+function writeComplete(path, bytes, mode) {
+  const tmp = path + ".aos-" + randomBytes(8).toString("hex") + ".tmp";
+  let fd;
+  try {
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
+    writeFileSync(fd, bytes);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmp, path);
+  } catch (e) {
+    if (fd !== undefined) closeSync(fd);
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 function checkComponentsInside(root, dir) {
   const rel = relative(root, dir);
@@ -1361,24 +1403,17 @@ for (const item of prepared) {
         continue;
       }
     }
-    const tmpDest = dest + ".aos-" + randomBytes(8).toString("hex") + ".tmp";
-    writeFileSync(tmpDest, finalBytes, { mode: entry.mode, flag: "wx" });
     let didBackup = false;
-    try {
-      if (existing !== undefined) {
-        ensureInside(stateDir, dirname(backupDest));
-        if (lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) throw new Error(backupDest + " already exists, so aos will not overwrite it");
-        writeFileSync(backupDest, readNoFollow(dest), { mode: item.existingMode, flag: "wx" });
-        didBackup = true;
-      }
-      renameSync(tmpDest, dest);
-    } catch (e) {
-      rmSync(tmpDest, { force: true });
-      throw e;
+    if (existing !== undefined) {
+      ensureInside(stateDir, dirname(backupDest));
+      if (lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) throw new Error(backupDest + " already exists, so aos will not overwrite it");
+      writeComplete(backupDest, readNoFollow(dest), item.existingMode);
+      didBackup = true;
     }
+    writeComplete(dest, finalBytes, entry.mode);
     if (didBackup) backedUp++;
     written++;
-  } catch (e) { fail(e.message); }
+  } catch (e) { fail(e.message + " (after writing " + written + " file(s); earlier replacements stand and previous files are backed up in " + join(stateDir, manifest.backupDir) + ")"); }
 }
 console.log(JSON.stringify({ written, backedUp }));
 `.trim();
@@ -1411,14 +1446,119 @@ function readDeferredSource(file: PlannedFile): Buffer {
   }
 }
 
+/** The fixed host-only staging root inside the state root. No container mounts it. */
+export function stagingRootFor(paths: AosPaths): string {
+  return join(paths.root, "import-staging");
+}
+
 /**
- * Stages planned files into a fresh host-private temp directory (mode 0700),
+ * Asserts the staging root is safe to use: no symlink on the way from AOS_ROOT,
+ * and no overlap with any mount source aos uses (agent state, projects, gitdirs,
+ * run dirs, tool dirs) or with the Docker build context (checked separately
+ * for the root itself). Read-only: creates nothing.
+ */
+export function assertStagingRootSafe(paths: AosPaths): void {
+  const stagingRoot = stagingRootFor(paths);
+  const rootStat = lstatSync(paths.root, { throwIfNoEntry: false });
+  if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new AosError(`${paths.root} is missing, a symlink, or not a directory, so aos will not stage imports there.`);
+  }
+  const stageStat = lstatSync(stagingRoot, { throwIfNoEntry: false });
+  if (stageStat !== undefined && (stageStat.isSymbolicLink() || !stageStat.isDirectory())) {
+    throw new AosError(`${stagingRoot} is a symlink or not a directory, so aos will not stage imports there. Remove it and run again.`);
+  }
+  const stageReal = canonicalPath(stagingRoot);
+  const mountRoots: [string, string][] = [
+    ["agent state (secrets)", paths.secrets],
+    ["projects", paths.projects],
+    ["session git directories", paths.gitdirs],
+    ["launch run state", paths.run],
+    ["developer tools", paths.developerTools],
+    ["treehouse pool", paths.treehouse],
+    ["worktree registry", paths.worktrees],
+    ["aos binaries", paths.bin],
+    ["GitHub repo pins", paths.githubRepos],
+  ];
+  for (const [label, mountRoot] of mountRoots) {
+    const real = canonicalPath(mountRoot);
+    if (stageReal === real || stageReal.startsWith(real + sep) || real.startsWith(stageReal + sep)) {
+      throw new AosError(`The import staging directory ${stagingRoot} overlaps ${label} (${mountRoot}), so aos will not stage imports there.`);
+    }
+  }
+}
+
+const STALE_STAGE_MS = 60 * 60 * 1000;
+
+/** Removes stage-* directories left behind by a hard-killed import (older than one hour). */
+export function sweepStaleStages(stagingRoot: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(stagingRoot);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith("stage-")) continue;
+    const path = join(stagingRoot, name);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink() && Date.now() - stat.mtimeMs > STALE_STAGE_MS) {
+      rmSync(path, { recursive: true, force: true });
+    }
+  }
+}
+
+/** Creates (or verifies) the staging root at mode 0700 after consent, then sweeps stale stages. */
+function ensureStagingRoot(paths: AosPaths): string {
+  assertStagingRootSafe(paths);
+  const stagingRoot = stagingRootFor(paths);
+  try {
+    mkdirSync(stagingRoot, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const raced = lstatSync(stagingRoot);
+    if (raced.isSymbolicLink() || !raced.isDirectory()) {
+      throw new AosError(`${stagingRoot} is a symlink or not a directory, so aos will not stage imports there. Remove it and run again.`);
+    }
+  }
+  const fd = openSync(stagingRoot, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  try {
+    fchmodSync(fd, 0o700);
+  } finally {
+    closeSync(fd);
+  }
+  sweepStaleStages(stagingRoot);
+  return stagingRoot;
+}
+
+/**
+ * Stages planned files into a fresh directory under the staging root, runs `run`
+ * with its path, and removes the directory afterwards, including on SIGINT or
+ * SIGTERM (via the process exit cleanup) and on ordinary return. A hard kill
+ * (SIGKILL) cannot run cleanup; stale stages are swept on the next import.
+ */
+export async function withStagedImport<T>(
+  files: readonly PlannedFile[],
+  backupDirRel: string,
+  stagingRoot: string,
+  run: (stagedDir: string) => Promise<T> | T,
+): Promise<T> {
+  const dir = stageImportFiles(files, backupDirRel, stagingRoot);
+  const detach = cleanupOnExit(() => rmSync(dir, { recursive: true, force: true }));
+  try {
+    return await run(dir);
+  } finally {
+    detach();
+  }
+}
+
+/**
+ * Stages planned files into a fresh directory under the staging root (mode 0700),
  * with a manifest and the writer script. The directory is mounted read-only
  * into the write container and removed afterwards; no container mounts it
  * read-write or otherwise.
  */
-export function stageImportFiles(files: readonly PlannedFile[], backupDirRel: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "aos-host-import-"));
+export function stageImportFiles(files: readonly PlannedFile[], backupDirRel: string, stagingRoot: string): string {
+  const dir = mkdtempSync(join(stagingRoot, "stage-"));
   try {
     mkdirSync(join(dir, "files"), { mode: 0o700 });
     const entries = files.map((file, index) => {
@@ -1483,28 +1623,35 @@ export function assertNoRunningSessionFor(agentDir: string): void {
 }
 
 function runWriterInDocker(stagedDir: string, agentDir: string): { written: number; backedUp: number } {
-  if (imageConfig() === undefined) {
-    throw new AosError(`The ${IMAGE} image is not built, so aos cannot copy files into agent state yet. Run "aos image build" first.`);
-  }
+  // The same validated image reference launches use: the immutable ID of the
+  // image built from this aos version for this Mac user, never the mutable tag.
+  const ready = assertImageReady(hostIds());
   const ids = hostIds();
+  const name = `aos-host-import-${process.pid}-${randomBytes(4).toString("hex")}`;
   const result = spawnSync(
     "docker",
     [
       ...dockerSelectionArgs(),
       "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-      ...PROXY_ENV_NAMES.flatMap((name) => ["--env", `${name}=`]),
+      ...PROXY_ENV_NAMES.flatMap((name2) => ["--env", `${name2}=`]),
+      "--name", name,
       "--user", `${ids.uid}:${ids.gid}`,
-      "-v", `${stagedDir}:/staged:ro`,
-      "-v", `${canonicalPath(agentDir)}:/state`,
+      "--mount", mountSpec({ hostPath: stagedDir, sandboxPath: "/staged", readonly: true }),
+      "--mount", mountSpec({ hostPath: canonicalPath(agentDir), sandboxPath: "/state" }),
       "--entrypoint", "node",
-      IMAGE, "/staged/writer.mjs", "/staged", "/state",
+      ready.id, "/staged/writer.mjs", "/staged", "/state",
     ],
     { encoding: "utf8", timeout: 600_000, maxBuffer: 10 * 1024 * 1024 },
   );
   const lastLine = result.stdout.trim().split("\n").filter(Boolean).pop() ?? "";
   if (result.error !== undefined || result.status !== 0) {
+    // A timed-out or killed Docker client does not prove the container stopped:
+    // remove the named writer explicitly and say so if that cannot be confirmed.
+    dockerSync(["rm", "-f", name]);
+    const gone = !dockerSync(["inspect", name]).ok;
     const detail = (result.stderr.trim() || lastLine || result.error?.message || "docker failed").split("\n").slice(0, 3).join(" ");
-    throw new AosError(`Writing the imported files into ${agentDir} failed: ${detail}`);
+    const cleanupNote = gone ? "" : ` The writer container ${name} could not be confirmed stopped; remove it by hand.`;
+    throw new AosError(`Writing the imported files into ${agentDir} failed: ${detail}${cleanupNote}`);
   }
   try {
     const parsed = JSON.parse(lastLine) as { written?: unknown; backedUp?: unknown };
@@ -1522,13 +1669,6 @@ function npmPackageOf(spec: AgentSpec): string | undefined {
   return spec.image.install.kind === "npm" ? spec.image.install.package : undefined;
 }
 
-/** Merges pin updates into the latest snapshot. Pure; callers hold the image writer lock. */
-export function mergePins(current: ReadonlyMap<string, AgentPin>, updates: ReadonlyMap<string, AgentPin>): Map<string, AgentPin> {
-  const merged = new Map(current);
-  for (const [name, pin] of updates) merged.set(name, pin);
-  return merged;
-}
-
 function assertStateOutsideDockerContext(paths: AosPaths): void {
   const root = canonicalPath(paths.root);
   const context = canonicalPath(DOCKER_CONTEXT_DIR);
@@ -1543,6 +1683,7 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
   const { paths, host, specs, ask, log } = options;
   assertStateOutsideDockerContext(paths);
   assertInitialised(paths);
+  assertStagingRootSafe(paths);
   log("Reuse the agents installed on this Mac.");
   log('Nothing is copied or changed until you answer "y". Every question defaults to No.');
   const pins = options.currentPins();
@@ -1607,11 +1748,17 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
       if (items.some((item) => item.changes.some((c) => c.includes(CONTAINER_HOST)))) loopbackRewritten = true;
     };
 
-    if (hasGroup(plan.config)) {
+    const canCopy = options.imageBuilt();
+    if (!canCopy && (hasGroup(plan.config) || hasGroup(plan.credentials))) {
+      log(
+        `${spec.name}: the aos-dev image is not built yet, so aos cannot copy its files. Run "aos image build", then run "aos host import ${spec.name}" again.`,
+      );
+    }
+    if (canCopy && hasGroup(plan.config)) {
       const question = `Copy the ${spec.name} config listed above? Changed files are first copied to ${displayPath(backupDir)}/, then replaced in place.`;
       if (await ask(question)) await apply(plan.config);
     }
-    if (hasGroup(plan.credentials)) {
+    if (canCopy && hasGroup(plan.credentials)) {
       const question = `Copy the ${spec.name} login files listed above? The Mac and the containers then share one login. If that login uses a refresh token, the side that refreshes first can sign the other side out. "aos secrets login ${spec.name}" gives the containers their own login.`;
       if (await ask(question)) await apply(plan.credentials);
     } else if (reuse.credentialHint !== undefined && (macVersion !== undefined || configFiles.length > 0)) {
@@ -1629,12 +1776,8 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
   if (updates.size > 0) {
     const byName = new Map(specs.map((spec) => [spec.name, spec]));
     const entries = [...updates.entries()].map(([name, pin]) => `${npmPackageOf(byName.get(name)!)}@${pin.version}`);
-    if (options.imageBuilt()) {
-      log(`aos: rebuilding aos-dev:local with the versions from this Mac: ${entries.join(", ")}.`);
-      return options.pinAndRebuild(updates);
-    }
-    options.pinOnly(updates);
-    log(`aos: pinned ${entries.join(", ")} in docker/agents.lock.json. Run "aos image build" before the next launch.`);
+    log(`aos: rebuilding aos-dev:local with the versions from this Mac: ${entries.join(", ")}.`);
+    return options.pinAndRebuild(updates);
   }
   return 0;
 }
@@ -1649,24 +1792,10 @@ export function hostImportDeps(paths: AosPaths, hostEnv: NodeJS.ProcessEnv): Omi
     imageBuilt: () => imageConfig() !== undefined,
     assertNoRunningSession: (agentDir) => assertNoRunningSessionFor(agentDir),
     writeFiles: async (files, agentDir, backupDirRel) => {
-      const stagedDir = stageImportFiles(files, backupDirRel);
-      try {
-        return runWriterInDocker(stagedDir, agentDir);
-      } finally {
-        rmSync(stagedDir, { recursive: true, force: true });
-      }
+      const stagingRoot = ensureStagingRoot(paths);
+      return withStagedImport(files, backupDirRel, stagingRoot, (stagedDir) => runWriterInDocker(stagedDir, agentDir));
     },
     pinAndRebuild: (updates) => buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates }),
-    pinOnly: (updates) => {
-      // Merge into the latest snapshot under the writer lock, so two pin-only
-      // imports cannot each serialize a stale snapshot over the other.
-      acquireImageBuildLock();
-      try {
-        writeAgentPins(mergePins(readAgentPins(), updates));
-      } finally {
-        releaseImageBuildLock();
-      }
-    },
     currentPins: () => readAgentPins(),
     now: () => new Date(),
     // The plan and the questions go to stderr together: confirmPrompt asks there,
