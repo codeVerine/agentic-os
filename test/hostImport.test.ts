@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -94,6 +94,34 @@ describe("rewriteForContainer", () => {
     assert.equal(rewriteForContainer("/Users/u/.claude-other/x", rewrites, "/Users/u").text, "/Users/u/.claude-other/x");
     const reported = rewriteForContainer("/Users/u/bin/tool", rewrites, "/Users/u");
     assert.deepEqual(reported.hostPaths, ["/Users/u/bin/tool"]);
+    // A spaced directory name earlier in one path value is not a new path start.
+    assert.equal(
+      rewriteForContainer("/Volumes/Backup Drive /Users/u/.claude/hooks/x.sh", rewrites, "/Users/u").text,
+      "/Volumes/Backup Drive /Users/u/.claude/hooks/x.sh",
+    );
+    // Command strings still rewrite their path tokens, respecting quotes.
+    assert.equal(rewriteForContainer("run /Users/u/.claude/hooks/x.sh -x", rewrites, "/Users/u").text, "run /home/agent/.claude/hooks/x.sh -x");
+    assert.equal(
+      rewriteForContainer('run "/Users/u/.claude/hooks/my tool.sh"', rewrites, "/Users/u").text,
+      'run "/home/agent/.claude/hooks/my tool.sh"',
+    );
+  });
+
+  test("JSON rewriting preserves __proto__ and constructor keys", () => {
+    const json = '{"mcpServers":{"__proto__":{"command":"x"},"s":{"url":"http://localhost:9"}},"constructor":{"a":1}}';
+    const result = rewriteForContainer(json, [], "/Users/u", "json");
+    const parsed = JSON.parse(result.text) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(parsed.mcpServers as object).sort(), ["__proto__", "s"]);
+    assert.ok(Object.hasOwn(parsed.mcpServers as object, "__proto__"));
+    assert.deepEqual(parsed.constructor, { a: 1 });
+    assert.match(result.text, /host\.docker\.internal:9/);
+  });
+
+  test("TOML rewriting decodes escaped string values before matching URLs", () => {
+    const text = "base_url = \"http:\\u002F\\u002Flocalhost:8317/v1\"\nlocal = 'http://127.0.0.1:9'\n";
+    const result = rewriteForContainer(text, [], "/Users/u", "toml");
+    assert.match(result.text, /host\.docker\.internal:8317/);
+    assert.match(result.text, /host\.docker\.internal:9/);
   });
 });
 
@@ -124,6 +152,9 @@ describe("dropKeys", () => {
       "",
     ].join("\n");
     const result = dropKeys(input, "toml", ["approval_policy", "sandbox_mode"]);
+    const escapedKey = dropKeys('"approval_polic\\U00000079" = "ask"', "toml", ["approval_policy"]);
+    assert.deepEqual(escapedKey.dropped, ["approval_policy"]);
+    assert.equal(escapedKey.text, "");
     assert.deepEqual(result.dropped.sort(), ["approval_policy", "sandbox_mode"]);
     assert.doesNotMatch(result.text, /on-request/);
     assert.doesNotMatch(result.text, /multi\nline/);
@@ -354,6 +385,97 @@ describe("planAgentImport and applyAgentImport", () => {
     assert.match(readFileSync(join(agentDir, ".aos-backup", "two", "settings.json"), "utf8"), /bypassPermissions/);
   });
 
+  test("a symlinked ancestor directory inside the config root refuses the item below it", () => {
+    const { home, host, paths } = fakeHome("planlink");
+    const claudeDir = join(home, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    const realPlugins = join(home, "real-plugins", "cache");
+    mkdirSync(realPlugins, { recursive: true });
+    writeFileSync(join(realPlugins, "p.json"), "{}");
+    symlinkSync(join(home, "real-plugins"), join(claudeDir, "plugins"), "dir");
+    const plan = planAgentImport(specByName("claude"), host, paths);
+    assert.ok(!plan.config.flatMap((i) => i.files).some((f) => f.target.startsWith("plugins/")));
+    assert.ok(plan.skipped.some((s) => s.source === "plugins/cache" && s.reason.includes("symlink")));
+  });
+
+  test("a hard-linked login file inside a skill tree is refused by relative path", () => {
+    const { home, host, paths } = fakeHome("planhard");
+    const claudeDir = join(home, ".claude");
+    mkdirSync(join(claudeDir, "skills"), { recursive: true });
+    writeFileSync(join(claudeDir, ".credentials.json"), '{"secret":"CREDTOKEN"}');
+    linkSync(join(claudeDir, ".credentials.json"), join(claudeDir, "skills", "hard-auth.json"));
+    const plan = planAgentImport(specByName("claude"), host, paths);
+    assert.ok(!plan.config.flatMap((i) => i.files).some((f) => f.content.includes("CREDTOKEN")));
+    assert.ok(plan.skipped.some((s) => s.source === "skills/hard-auth.json" && s.reason.includes("hard link")));
+    // The credential item itself is not hard-linked (the skills copy is the second link):
+    // removing the alias later would restore it; here the login file has nlink 2, so it is refused too.
+    assert.ok(plan.credentials.length === 0);
+    assert.ok(plan.skipped.some((s) => s.source === ".credentials.json" && s.reason.includes("hard link")));
+  });
+
+  test("AOS_ROOT nested inside a copied tree is pruned at that level of the walk", () => {
+    const home = join(base, "planprune");
+    const claudeDir = join(home, ".claude");
+    mkdirSync(join(claudeDir, "skills", "aosstate", "secrets"), { recursive: true });
+    mkdirSync(join(claudeDir, "skills", "keep"), { recursive: true });
+    writeFileSync(join(claudeDir, "skills", "aosstate", "secrets", "env"), "KEY=should-not-copy");
+    writeFileSync(join(claudeDir, "skills", "keep", "k.md"), "keep");
+    const host: HostContext = { home, env: { HOME: home } };
+    const paths = aosPaths(join(claudeDir, "skills", "aosstate"));
+    mkdirSync(join(paths.root, "secrets"), { recursive: true });
+    const spec: AgentSpec = {
+      ...specByName("claude"),
+      hostReuse: {
+        versionArgs: ["claude", "--version"],
+        pathRewrites: () => [],
+        config: [{ kind: "dir", source: (h) => join(claudeDir, "skills"), root: () => claudeDir, target: "skills" }],
+        credentials: [],
+      },
+    };
+    const plan = planAgentImport(spec, host, paths);
+    const targets = plan.config.flatMap((i) => i.files).map((f) => f.target);
+    assert.deepEqual(targets, ["skills/keep/k.md"]);
+    assert.ok(plan.skipped.some((s) => s.source === "skills/aosstate" && s.reason.includes("inside AOS_ROOT")));
+  });
+
+  test("interrupted publication keeps the live file and its backup copy", () => {
+    const { home, host, paths } = fakeHome("planpub");
+    const claudeDir = join(home, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(join(claudeDir, "settings.json"), '{"a":2}');
+    const plan = planAgentImport(specByName("claude"), host, paths);
+    const agentDir = join(paths.secrets, "claude");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "settings.json"), '{"a":1}');
+    const backupDir = join(agentDir, ".aos-backup", "s");
+    const files = plan.config.flatMap((i) => i.files).filter((f) => f.target === "settings.json");
+    let calls = 0;
+    const guard = () => {
+      calls++;
+      if (calls === 2) throw new AosError("interrupted before publish");
+    };
+    assert.throws(() => applyAgentImport(files, agentDir, backupDir, guard), /interrupted/);
+    assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"a":1}');
+    assert.equal(readFileSync(join(backupDir, "settings.json"), "utf8"), '{"a":1}');
+    assert.ok(!readdirSync(agentDir).some((n) => n.includes(".tmp")));
+  });
+
+  test("codex config.toml import decodes escaped URLs and drops quoted policy keys", () => {
+    const { home, host, paths } = fakeHome("plancodex");
+    const codexDir = join(home, ".codex");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(
+      join(codexDir, "config.toml"),
+      '"approval_polic\\U00000079" = "on-request"\nbase_url = "http:\\u002F\\u002Flocalhost:8317/v1"\n"weird\\u002Fkey" = "x"\n',
+    );
+    const plan = planAgentImport(specByName("codex"), host, paths);
+    const file = plan.config.flatMap((i) => i.files).find((f) => f.target === "config.toml");
+    assert.ok(file);
+    const text = file.content.toString();
+    assert.doesNotMatch(text, /on-request/);
+    assert.match(text, /host\.docker\.internal:8317/);
+  });
+
   test("assertSafeTarget rejects escapes", () => {
     assert.doesNotThrow(() => assertSafeTarget("config/opencode.json"));
     assert.throws(() => assertSafeTarget("../evil"), AosError);
@@ -450,6 +572,7 @@ describe("runHostImport", () => {
       npmHasVersion: () => true,
       imageBuilt: () => true,
       sessionsRunning: () => false,
+      withStateLock: async (run) => run(),
       pinAndRebuild: async (updates) => {
         rebuildBatches.push([...updates.entries()].map(([n, p]) => [n, p.version] as [string, string]).sort());
         return 7;
@@ -541,7 +664,7 @@ describe("runHostImport", () => {
 
   test("an AOS_ROOT inside the docker build context is refused", async () => {
     const ctx = setup("run-dockerctx", []);
-    const paths = aosPaths(join(DOCKER_CONTEXT_DIR, "aos-state-test"));
+    const paths = aosPaths(mkdtempSync(join(DOCKER_CONTEXT_DIR, "aos-state-test-")));
     mkdirSync(join(paths.root, "secrets"), { recursive: true });
     try {
       await assert.rejects(() => runHostImport({ ...ctx.options, paths }), /docker build context/);

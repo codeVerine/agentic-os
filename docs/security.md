@@ -126,10 +126,12 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
   `secrets/<agent>/`. It never writes to the Mac's agent directories, and nothing in a container can reach them.
   The writer creates directories one component at a time with `lstat` checks, validates every target before the
   first write, and refuses a symlinked target file, so a symlink planted by an agent cannot redirect a write.
-  Symlinks in the Mac config are not followed either, so a login file linked into a config directory cannot be
-  copied without the separate login confirmation, and login bytes are read only after that answer. While any aos
-  session is running the import refuses to write into agent config, and it refuses an `AOS_ROOT` inside the
-  Docker build context. Login files are copied only after a separate confirmation with the file list shown
+  Symlinks and hard links in the Mac config are not followed either, so a login file linked into a config
+  directory cannot be copied without the separate login confirmation, and login bytes are read only after that
+  answer. The import holds an exclusive lock on the state root for its whole write, launch and login register a
+  live-session marker under the same lock, and the import refuses while any live marker exists; a launch or login
+  started during an import waits for the lock. This does not depend on Docker. The import also refuses an
+  `AOS_ROOT` inside the Docker build context. Login files are copied only after a separate confirmation with the file list shown
   (default No), and the macOS Keychain is never read.
 
 - **No privilege escalation in the container.** Every `docker run` aos starts uses `--cap-drop ALL` and

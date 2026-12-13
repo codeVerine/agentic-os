@@ -10,6 +10,8 @@ export interface HostContext {
 export interface HostItem {
   /** Absolute Mac path of the file or directory. */
   readonly source: (host: HostContext) => string;
+  /** Lexical root the source is vetted against: no symlink is allowed at or below it. */
+  readonly root?: (host: HostContext) => string;
   /** Destination relative to secrets/<agent>/, POSIX separators, no "..", no leading "/". */
   readonly target: string;
   readonly kind: "file" | "dir";
@@ -57,9 +59,9 @@ type DirFn = (host: HostContext) => string;
 type ItemOpts = Omit<HostItem, "source" | "target" | "kind">;
 
 export function hostFile(dirFn: DirFn, rel: string, target?: string, opts: ItemOpts = {}): HostItem {
-  return { kind: "file", source: (h) => join(dirFn(h), rel), target: target ?? rel, ...opts };
+  return { kind: "file", source: (h) => join(dirFn(h), rel), root: dirFn, target: target ?? rel, ...opts };
 }
 
 export function hostDir(dirFn: DirFn, rel: string, target?: string, opts: ItemOpts = {}): HostItem {
-  return { kind: "dir", source: (h) => join(dirFn(h), rel), target: target ?? rel, ...opts };
+  return { kind: "dir", source: (h) => join(dirFn(h), rel), root: dirFn, target: target ?? rel, ...opts };
 }

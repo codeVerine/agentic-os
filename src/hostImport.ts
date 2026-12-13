@@ -18,7 +18,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import type { AgentPin, AgentSpec } from "./agents.ts";
-import { DOCKER_CONTEXT_DIR, imageConfig, hostIds, runningLaunchContainers, acquireImageBuildLock, releaseImageBuildLock } from "./docker.ts";
+import { DOCKER_CONTEXT_DIR, imageConfig, hostIds, acquireImageBuildLock, releaseImageBuildLock } from "./docker.ts";
 import { AosError } from "./errors.ts";
 import { readTextFileInside, writePrivateFileAtomic } from "./fsutil.ts";
 import type { HostContext, HostItem, HostPathRewrite } from "./hostReuseSpec.ts";
@@ -26,6 +26,7 @@ import { hostToolEnv } from "./hostenv.ts";
 import { buildAgentImage } from "./image.ts";
 import { confirmPrompt, npmLookupEnv, readAgentPins, writeAgentPins } from "./imageUpdate.ts";
 import { assertInitialised, canonicalPath, type AosPaths } from "./paths.ts";
+import { hasLiveSessionMarker, withStateLock as withSecretsStateLock } from "./sessionLock.ts";
 
 export const CONTAINER_HOST = "host.docker.internal";
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -83,8 +84,10 @@ export interface HostImportOptions {
   readonly hostVersion: (spec: AgentSpec) => string | undefined;
   readonly npmHasVersion: (pkg: string, version: string) => boolean | undefined;
   readonly imageBuilt: () => boolean;
-  /** True while any aos session container is running and could mutate the destination tree. */
+  /** True while a live session (launch or login) marker exists for this state root. */
   readonly sessionsRunning: () => boolean;
+  /** Runs `run` under the exclusive state lock shared with live sessions. */
+  readonly withStateLock: <T>(run: () => Promise<T> | T) => Promise<T>;
   readonly pinAndRebuild: (updates: ReadonlyMap<string, AgentPin>) => Promise<number>;
   readonly pinOnly: (updates: ReadonlyMap<string, AgentPin>) => void;
   readonly currentPins: () => ReadonlyMap<string, AgentPin>;
@@ -206,21 +209,48 @@ function normalizePrefix(from: string): string {
 }
 
 /**
- * Rewrites agent-directory path prefixes at the start of a value or after a delimiter.
- * A prefix that is merely a substring of a longer path (preceded by a path character)
- * is left alone.
+ * Rewrites agent-directory prefixes by path components. A value that is itself a path
+ * (starts with "/") is rewritten only at its start, so a spaced directory name earlier
+ * in the value cannot make a later substring look like the start of a new path. Other
+ * values (commands, assignments) are scanned token by token, respecting quotes.
  */
 function rewritePaths(value: string, rewrites: readonly HostPathRewrite[], addChange: (line: string) => void): string {
+  const sorted = [...rewrites]
+    .map((r) => ({ from: normalizePrefix(r.from), to: r.to }))
+    .sort((a, b) => b.from.length - a.from.length);
   let out = value;
-  for (const rewrite of [...rewrites].sort((a, b) => b.from.length - a.from.length)) {
-    const from = normalizePrefix(rewrite.from);
-    const pattern = new RegExp(`(^|[^A-Za-z0-9._~%+\\/-])(${escapeRegExp(from)})(?=$|\\/|[^A-Za-z0-9._~%+-])`, "g");
-    let matched = false;
-    out = out.replace(pattern, (_m, prefix: string) => {
-      matched = true;
-      return `${prefix}${rewrite.to}`;
-    });
-    if (matched) addChange(`${from} -> ${rewrite.to}`);
+  if (out.startsWith("/")) {
+    for (const rewrite of sorted) {
+      if (out.startsWith(rewrite.from) && (out.length === rewrite.from.length || out[rewrite.from.length] === "/")) {
+        out = rewrite.to + out.slice(rewrite.from.length);
+        addChange(`${rewrite.from} -> ${rewrite.to}`);
+      }
+    }
+    return out;
+  }
+  for (const rewrite of sorted) {
+    const edits: { start: number; end: number; replacement: string }[] = [];
+    for (const match of out.matchAll(/"([^"\\]|\\.)*"|'[^']*'|\S+/g)) {
+      const token = match[0];
+      let start = 0;
+      const eq = token.indexOf("=");
+      const firstSlash = token.indexOf("/");
+      const firstQuote = token.search(/["']/);
+      if (eq > 0 && (firstSlash === -1 || eq < firstSlash) && (firstQuote === -1 || eq < firstQuote)) start = eq + 1;
+      while (start < token.length && "\"'([{<".includes(token[start]!)) start++;
+      let end = token.length;
+      while (end > start && ",;:)]}\"'".includes(token[end - 1]!)) end--;
+      const core = token.slice(start, end);
+      if (core.startsWith(rewrite.from) && (core.length === rewrite.from.length || core[rewrite.from.length] === "/")) {
+        edits.push({ start: match.index + start, end: match.index + start + rewrite.from.length, replacement: rewrite.to });
+      }
+    }
+    if (edits.length > 0) {
+      addChange(`${rewrite.from} -> ${rewrite.to}`);
+      for (const edit of edits.sort((a, b) => b.start - a.start)) {
+        out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end);
+      }
+    }
   }
   return out;
 }
@@ -248,7 +278,7 @@ function walkJsonStrings(value: unknown, visit: (text: string) => string): { val
   }
   if (isPlainObject(value)) {
     let changed = false;
-    const next: Record<string, unknown> = {};
+    const next: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [key, entry] of Object.entries(value)) {
       const result = walkJsonStrings(entry, visit);
       changed ||= result.changed;
@@ -263,7 +293,7 @@ export function rewriteForContainer(
   text: string,
   rewrites: readonly HostPathRewrite[],
   hostHome: string,
-  format: "json" | "text" = "text",
+  format: "json" | "toml" | "text" = "text",
 ): RewriteResult {
   const changes: string[] = [];
   const seenChanges = new Set<string>();
@@ -291,6 +321,11 @@ export function rewriteForContainer(
       return { text, changes, hostPaths: [...hostPaths].sort() };
     }
     const out = `${JSON.stringify(walked.value, null, 2)}\n`;
+    return { text: out, changes, hostPaths: [...hostPaths].sort() };
+  }
+  if (format === "toml") {
+    const out = rewriteTomlStrings(text, rewrites, addChange);
+    collectHostPaths(out, hostHome, hostPaths);
     return { text: out, changes, hostPaths: [...hostPaths].sort() };
   }
   const out = rewritePaths(rewriteUrls(text, addChange), rewrites, addChange);
@@ -345,6 +380,120 @@ export function stripJsonc(text: string): string {
       if (stripped[j] === "]" || stripped[j] === "}") continue;
     }
     out += ch;
+  }
+  return out;
+}
+
+/** Decodes TOML basic-string escapes, including \uXXXX and \UXXXXXXXX forms. */
+function decodeTomlBasic(content: string): string {
+  let out = "";
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const esc = content[++i];
+    if (esc === undefined) {
+      out += "\\";
+      break;
+    }
+    switch (esc) {
+      case "b": out += "\b"; break;
+      case "t": out += "\t"; break;
+      case "n": out += "\n"; break;
+      case "f": out += "\f"; break;
+      case "r": out += "\r"; break;
+      case '"': out += '"'; break;
+      case "\\": out += "\\"; break;
+      case "\n":
+        while (content[i + 1] === " " || content[i + 1] === "\t" || content[i + 1] === "\n" || content[i + 1] === "\r") i++;
+        break;
+      case "u":
+      case "U": {
+        const digits = esc === "u" ? 4 : 8;
+        const hex = content.slice(i + 1, i + 1 + digits);
+        if (!/^[0-9A-Fa-f]+$/.test(hex) || hex.length !== digits) throw new AosError("invalid TOML escape");
+        const code = Number.parseInt(hex, 16);
+        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new AosError("invalid TOML escape");
+        out += String.fromCodePoint(code);
+        i += digits;
+        break;
+      }
+      default:
+        throw new AosError("invalid TOML escape");
+    }
+  }
+  return out;
+}
+
+function encodeTomlBasic(value: string, multiline: boolean): string {
+  if (!multiline) return JSON.stringify(value);
+  const encoded = value
+    .replaceAll("\\", "\\\\")
+    .replaceAll('"', '\\"')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return `"""${encoded}"""`;
+}
+
+/** Rewrites URLs and paths inside decoded TOML string values (and string keys). */
+function rewriteTomlStrings(
+  text: string,
+  rewrites: readonly HostPathRewrite[],
+  addChange: (line: string) => void,
+): string {
+  let out = "";
+  let i = 0;
+  const rewriteValue = (decoded: string) => rewritePaths(rewriteUrls(decoded, addChange), rewrites, addChange);
+  while (i < text.length) {
+    const triple = text.slice(i, i + 3);
+    if (triple === '"""' || triple === "'''") {
+      const basic = triple[0] === '"';
+      let j = i + 3;
+      while (j < text.length) {
+        if (basic && text[j] === "\\") { j += 2; continue; }
+        if (text.startsWith(triple, j)) break;
+        j++;
+      }
+      if (j >= text.length) { out += text.slice(i); break; }
+      const raw = text.slice(i + 3, j);
+      try {
+        const decoded = basic ? decodeTomlBasic(raw) : raw;
+        const rewritten = rewriteValue(decoded);
+        out += rewritten === decoded ? text.slice(i, j + 3) : basic ? encodeTomlBasic(rewritten, true) : `${triple}${rewritten}${triple}`;
+      } catch {
+        out += text.slice(i, j + 3);
+      }
+      i = j + 3;
+    } else if (text[i] === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      if (j >= text.length) { out += text.slice(i); break; }
+      const raw = text.slice(i + 1, j);
+      try {
+        const decoded = decodeTomlBasic(raw);
+        const rewritten = rewriteValue(decoded);
+        out += rewritten === decoded ? text.slice(i, j + 1) : encodeTomlBasic(rewritten, false);
+      } catch {
+        out += text.slice(i, j + 1);
+      }
+      i = j + 1;
+    } else if (text[i] === "'") {
+      const j = text.indexOf("'", i + 1);
+      if (j < 0) { out += text.slice(i); break; }
+      const raw = text.slice(i + 1, j);
+      const rewritten = rewriteValue(raw);
+      out += rewritten === raw || rewritten.includes("'") ? text.slice(i, j + 1) : `'${rewritten}'`;
+      i = j + 1;
+    } else if (text[i] === "#") {
+      const j = text.indexOf("\n", i);
+      const end = j < 0 ? text.length : j;
+      out += text.slice(i, end);
+      i = end;
+    } else {
+      out += text[i];
+      i++;
+    }
   }
   return out;
 }
@@ -423,9 +572,9 @@ function parseTomlKey(line: string): string[] | undefined {
       if (j >= line.length) return undefined;
       const token = line.slice(i, j + 1);
       try {
-        segments.push(JSON.parse(token) as string);
+        segments.push(decodeTomlBasic(token.slice(1, -1)));
       } catch {
-        segments.push(token.slice(1, -1));
+        return undefined;
       }
       i = j + 1;
     } else if (ch === "'") {
@@ -534,6 +683,27 @@ function realRoot(paths: AosPaths): string {
 
 const SYMLINK_REASON = "is a symlink, so aos does not follow it; copy it by hand if you need it";
 
+const HARDLINK_REASON = "has more than one hard link, so aos will not copy it";
+
+/** Reads a regular file with a no-follow open and checks the opened file is the vetted one (same dev/ino). */
+function readVettedFile(path: string): Buffer {
+  const link = lstatSync(path);
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== link.dev || opened.ino !== link.ino) {
+      throw new AosError(`${path} changed while aos was reading it.`);
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function insideDir(childReal: string, dirReal: string): boolean {
+  return childReal === dirReal || childReal.startsWith(dirReal + sep);
+}
+
 function planItem(
   spec: AgentSpec,
   item: HostItem,
@@ -544,16 +714,46 @@ function planItem(
   deniedRealPaths: ReadonlySet<string>,
 ): PlannedItem | undefined {
   const source = item.source(host);
-  let linkStat;
   try {
-    linkStat = lstatSync(source);
+    lstatSync(source);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  if (linkStat.isSymbolicLink()) {
+  // Vet the whole path at and below the item root: no symlink anywhere on it.
+  // Links above the root are resolved the same way on both sides of the check.
+  const rootLex = item.root !== undefined ? item.root(host) : dirname(source);
+  let rootStat;
+  try {
+    rootStat = lstatSync(rootLex);
+  } catch {
+    return undefined;
+  }
+  const displayFor = (_component: string): string => item.target;
+  if (rootStat.isSymbolicLink()) {
     skipped.push({ source: item.target, reason: SYMLINK_REASON });
     return undefined;
+  }
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(rootLex);
+  } catch {
+    return undefined;
+  }
+  const relLex = relative(rootLex, source);
+  if (relLex === ".." || relLex.startsWith(`..${sep}`)) {
+    skipped.push({ source: item.target, reason: "is outside its config directory, so aos will not copy it" });
+    return undefined;
+  }
+  let current = rootLex;
+  for (const segment of relLex === "" ? [] : relLex.split(sep)) {
+    current = join(current, segment);
+    const stat = lstatSync(current, { throwIfNoEntry: false });
+    if (stat === undefined) return undefined;
+    if (stat.isSymbolicLink()) {
+      skipped.push({ source: displayFor(current), reason: SYMLINK_REASON });
+      return undefined;
+    }
   }
   let realSource: string;
   try {
@@ -561,12 +761,16 @@ function planItem(
   } catch {
     return undefined;
   }
-  const rootReal = realRoot(paths);
-  if (realSource === rootReal || realSource.startsWith(rootReal + sep)) {
+  if (realSource !== join(rootReal, relLex)) {
+    skipped.push({ source: item.target, reason: SYMLINK_REASON });
+    return undefined;
+  }
+  const aosReal = realRoot(paths);
+  if (insideDir(realSource, aosReal)) {
     skipped.push({ source, reason: `it is inside AOS_ROOT (${paths.root}), so it is already aos state` });
     return undefined;
   }
-  const followed = statSync(source);
+  const followed = lstatSync(source);
   if (item.kind === "file" && followed.isDirectory()) {
     skipped.push({ source, reason: "expected a file" });
     return undefined;
@@ -595,14 +799,28 @@ function planItem(
           continue;
         }
         if (entryLink.isDirectory()) {
+          let entryReal: string;
+          try {
+            entryReal = realpathSync(entryPath);
+          } catch {
+            continue;
+          }
+          if (insideDir(entryReal, aosReal)) {
+            skipped.push({ source: `${item.target}/${rel}`, reason: `it is inside AOS_ROOT (${paths.root}), so it is already aos state` });
+            continue;
+          }
           walk(entryPath, rel);
         } else if (entryLink.isFile()) {
+          if (entryLink.nlink > 1) {
+            skipped.push({ source: `${item.target}/${rel}`, reason: HARDLINK_REASON });
+            continue;
+          }
           if (entryLink.size > MAX_FILE_BYTES) {
             skipped.push({ source: `${item.target}/${rel}`, reason: "larger than 10 MB" });
             continue;
           }
           const entryReal = realpathSync(entryPath);
-          if (deniedRealPaths.has(entryReal) || !(entryReal === realSource || entryReal.startsWith(realSource + sep))) {
+          if (deniedRealPaths.has(entryReal) || !insideDir(entryReal, realSource)) {
             skipped.push({ source: `${item.target}/${rel}`, reason: "resolves outside the copied directory, so aos will not copy it" });
             continue;
           }
@@ -613,11 +831,18 @@ function planItem(
           }
           const target = `${item.target}/${rel}`;
           assertSafeTarget(target);
+          let content: Buffer;
+          try {
+            content = readVettedFile(entryPath);
+          } catch {
+            skipped.push({ source: `${item.target}/${rel}`, reason: "changed while aos was reading it, so aos will not copy it" });
+            continue;
+          }
           files.push({
             source: entryPath,
             realSource: entryReal,
             target,
-            content: readFileSync(entryPath),
+            content,
             executable: (entryLink.mode & 0o100) !== 0,
             size: entryLink.size,
           });
@@ -637,6 +862,10 @@ function planItem(
     skipped.push({ source, reason: "not a regular file" });
     return undefined;
   }
+  if (followed.nlink > 1) {
+    skipped.push({ source: item.target, reason: HARDLINK_REASON });
+    return undefined;
+  }
   if (followed.size > MAX_FILE_BYTES) {
     skipped.push({ source, reason: "larger than 10 MB" });
     return undefined;
@@ -653,7 +882,13 @@ function planItem(
       hostPaths: [],
     };
   }
-  const bytes = readFileSync(source);
+  let bytes: Buffer;
+  try {
+    bytes = readVettedFile(source);
+  } catch {
+    skipped.push({ source: item.target, reason: "changed while aos was reading it, so aos will not copy it" });
+    return undefined;
+  }
   const changes: string[] = [];
   let hostPaths: readonly string[] = [];
   let content: Buffer = bytes;
@@ -694,7 +929,12 @@ function planItem(
     }
     if (item.rewrite === true) {
       try {
-        const result = rewriteForContainer(text, spec.hostReuse!.pathRewrites(host), host.home, item.format === "json" || item.format === "jsonc" ? "json" : "text");
+        const result = rewriteForContainer(
+          text,
+          spec.hostReuse!.pathRewrites(host),
+          host.home,
+          item.format === "json" || item.format === "jsonc" ? "json" : item.format === "toml" ? "toml" : "text",
+        );
         text = result.text;
         changes.push(...result.changes);
         hostPaths = result.hostPaths;
@@ -713,6 +953,7 @@ function planItem(
     hostPaths,
   };
 }
+
 
 export function planAgentImport(spec: AgentSpec, host: HostContext, paths: AosPaths): AgentImportPlan {
   const config: PlannedItem[] = [];
@@ -919,8 +1160,9 @@ function readSourceBytes(file: PlannedFile): Buffer {
   if (link === undefined || link.isSymbolicLink() || !link.isFile()) {
     throw new AosError(`${file.source} is missing, a symlink, or not a regular file, so aos will not copy it.`);
   }
+  if (link.nlink > 1) throw new AosError(`${file.source} has more than one hard link, so aos will not copy it.`);
   if (link.size > MAX_FILE_BYTES) throw new AosError(`${file.source} is larger than 10 MB, so aos will not copy it.`);
-  return readFileNoFollow(file.source);
+  return readVettedFile(file.source);
 }
 
 function mergeJson(existingText: string | undefined, content: Buffer, mergeKeys: readonly string[], dest: string): Buffer {
@@ -997,8 +1239,9 @@ export function applyAgentImport(
         continue;
       }
     }
-    // Stage the replacement beside the destination first, so the live file stays
-    // in place until its replacement is complete and its old bytes can be preserved.
+    // Stage the replacement beside the destination, copy the live bytes to the
+    // backup slot, then publish with one atomic rename. The live name keeps the
+    // old file until the rename, so an interruption never leaves it missing.
     const staged = `${dest}.aos-${randomBytes(8).toString("hex")}.tmp`;
     writePrivateFileAtomic(staged, finalBytes, desiredMode);
     let backedUpThisFile = false;
@@ -1008,19 +1251,12 @@ export function applyAgentImport(
         if (lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) {
           throw new AosError(`${backupDest} already exists, so aos will not overwrite it. Remove the backup directory and run again.`);
         }
-        renameSync(dest, backupDest);
+        writePrivateFileAtomic(backupDest, readFileNoFollow(dest), existing.mode & 0o777);
         backedUpThisFile = true;
       }
       guard?.();
       renameSync(staged, dest);
     } catch (error) {
-      if (backedUpThisFile) {
-        try {
-          renameSync(backupDest, dest);
-        } catch {
-          // Nothing more can be done; the error below names the backup location.
-        }
-      }
       rmSync(staged, { force: true });
       throw error;
     }
@@ -1116,11 +1352,15 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
     const guard = () => {
       if (options.sessionsRunning()) throw new AosError(`${spec.name}: ${SESSIONS_RUNNING_REASON}`);
     };
-    const apply = (items: readonly PlannedItem[]) => {
-      guard();
-      ensureAgentDirsAfterConsent(paths, spec);
-      const files = items.flatMap((item) => item.files);
-      const result = applyAgentImport(files, agentDir, backupDir, guard);
+    const apply = async (items: readonly PlannedItem[]) => {
+      // Hold the state lock for the whole write: a launch or login registering
+      // during the import waits for it, and any live marker refuses the write.
+      const result = await options.withStateLock(() => {
+        if (options.sessionsRunning()) throw new AosError(`${spec.name}: ${SESSIONS_RUNNING_REASON}`);
+        ensureAgentDirsAfterConsent(paths, spec);
+        const files = items.flatMap((item) => item.files);
+        return applyAgentImport(files, agentDir, backupDir, guard);
+      });
       if (result.written > 0) log(`aos: copied ${result.written} files into ${displayPath(agentDir)}.`);
       else log(`aos: the ${spec.name} files in ${displayPath(agentDir)} are already up to date.`);
       if (result.backedUp > 0) log(`aos: saved ${result.backedUp} previous files in ${displayPath(backupDir)}.`);
@@ -1130,11 +1370,11 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
 
     if (hasGroup(plan.config)) {
       const question = `Copy the ${spec.name} config listed above? Changed files are moved to ${displayPath(backupDir)}/ first.`;
-      if (await ask(question)) apply(plan.config);
+      if (await ask(question)) await apply(plan.config);
     }
     if (hasGroup(plan.credentials)) {
       const question = `Copy the ${spec.name} login files listed above? The Mac and the containers then share one login. If that login uses a refresh token, the side that refreshes first can sign the other side out. "aos secrets login ${spec.name}" gives the containers their own login.`;
-      if (await ask(question)) apply(plan.credentials);
+      if (await ask(question)) await apply(plan.credentials);
     } else if (reuse.credentialHint !== undefined && (macVersion !== undefined || configFiles.length > 0)) {
       log(reuse.credentialHint);
     }
@@ -1168,7 +1408,8 @@ export function hostImportDeps(paths: AosPaths, hostEnv: NodeJS.ProcessEnv): Omi
     hostVersion: (spec) => readHostVersion(spec, hostEnv),
     npmHasVersion: (pkg, version) => npmHasVersion(pkg, version, hostEnv),
     imageBuilt: () => imageConfig() !== undefined,
-    sessionsRunning: () => runningLaunchContainers().length > 0,
+    sessionsRunning: () => hasLiveSessionMarker(paths.secrets),
+    withStateLock: (run) => withSecretsStateLock(paths.secrets, run),
     pinAndRebuild: (updates) => buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates }),
     pinOnly: (updates) => {
       // Merge into the latest snapshot under the writer lock, so two pin-only

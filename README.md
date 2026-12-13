@@ -205,7 +205,8 @@ shown on stderr, so both the terminal that asks the questions and the one that s
 
 While copying, aos rewrites host-only values for the container: a loopback URL (`127.0.0.1`, `localhost`, `[::1]`
 or `0.0.0.0`, with a scheme) becomes `host.docker.internal`, and a path under the agent's Mac config directory
-becomes the matching container path. Other host paths stay as they are and are listed in the plan, because Mac
+becomes the matching container path. Other host paths stay as they are; the plan reports a count of them per
+file, never the values, because Mac
 binaries and paths do not exist in the Linux container. Keys that the Mac config reads from shell environment
 variables are not copied; put them in `secrets/env`. A few keys are dropped so sessions keep full autonomy:
 Claude `permissions.defaultMode`, `skipDangerousModePermissionPrompt` and `sandbox`, Codex `approval_policy` and
@@ -215,14 +216,15 @@ The import is one-way: aos only reads the Mac agent directories and never writes
 `secrets/<agent>/` are first moved to `secrets/<agent>/.aos-backup/<stamp>/`. Large items (over 2000 files or
 100 MB, or single files over 10 MB) are listed as not copied. Symlinks in the Mac config are not followed: a
 linked file or directory is listed as not copied (by its path in the tree), so a login file linked into a skill
-directory can never ride along with a config copy. While an aos session is running, aos refuses to write into
-that agent's config at all; stop the session and run again. It also refuses an `AOS_ROOT` inside the install's
+directory can never ride along with a config copy. A hard-linked file is refused the same way. While copying,
+aos holds an exclusive lock on the state root: a launch or login that is running for this state root makes the
+import refuse, and a launch or login started during the import waits for the lock and proceeds afterwards. This
+exclusion does not depend on Docker being reachable. The import also refuses an `AOS_ROOT` inside the install's
 `docker/` build context, so imported logins can never be sent to the Docker daemon as build context.
 
 Re-running the import replaces config changes made since the last import, including entries aos itself added at
 launch (Codex project trust tables, for example), after backing the replaced files up. Launch adds its own
-entries back when a project is launched again. Running sessions keep their old config. Start new sessions to use
-the imported config.
+entries back when a project is launched again. Start new sessions to use the imported config.
 
 With Docker engines other than Docker Desktop (for example Colima), a server on the Mac that listens only on
 127.0.0.1 can be out of reach at `host.docker.internal`. Make it listen on the Docker gateway address too.

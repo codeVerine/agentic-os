@@ -63,6 +63,7 @@ export const claude: AgentSpec = {
       {
         kind: "file",
         source: (h) => (h.env.CLAUDE_CONFIG_DIR?.trim() ? join(claudeDir(h), ".claude.json") : join(h.home, ".claude.json")),
+        root: (h) => (h.env.CLAUDE_CONFIG_DIR?.trim() ? claudeDir(h) : h.home),
         target: ".claude.json",
         format: "json",
         jsonKeys: ["mcpServers"],
