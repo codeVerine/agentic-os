@@ -121,8 +121,7 @@ aos secrets login opencode
 aos secrets login pi
 
 mkdir -p ~/code/demo && cd ~/code/demo
-git init && git commit --allow-empty -m "Start demo"
-aos pi                 # Pi's own interface, running in Docker, on this project
+aos pi                 # offers git init and a first commit, then opens Pi on this project
 ```
 
 Set `AOS_ROOT` to use a directory other than `~/AgenticOS`.
@@ -132,8 +131,14 @@ only a convenient optional place for projects. The project is the git repository
 `aos` in. Only that folder is mounted into the container (or, without `--here`, only the worktree `aos` leased
 for it). The agent starts in the same subdirectory you ran it from, or at the worktree root when that
 subdirectory does not exist in the worktree, such as an untracked or ignored directory. The repository needs
-at least one commit (a Sandcastle requirement); a directory outside a git repository is refused and `aos`
-never runs `git init` for you.
+at least one commit. In a folder with no `.git`, `aos` shows what it will commit and asks before it runs
+`git init` and makes a first commit. It leaves out secret-looking files (such as `.env` and `*.pem`), files
+with a private key, unreadable files, files over 50 MiB and nested repositories, and lists them in
+`.git/info/exclude`. It does not write a `.gitignore`. It runs git without your git config, so the first
+commit is not signed, and a folder that needs a git filter (such as Git LFS) is refused. With no terminal to
+ask in, pass `--git-init`. A folder with more than 64 MiB of file names, or a `.git` with no commits, is
+refused: make the first commit yourself. `aos` never creates a remote or pushes; it prints the `gh repo
+create` command to run if you want one.
 
 A linked worktree (`git worktree add`, including one `aos` itself leased from treehouse) works as the
 launch directory too: Sandcastle also mounts the main repository's `.git` at its host path so git inside the
@@ -173,6 +178,7 @@ aos opencode --help
 | `aos secrets login <agent> [args]` | Runs the agent's own login flow in a throwaway `aos-dev` container that mounts only that agent's login directory. Extra arguments go to the agent's login command. |
 | `aos claude` / `aos codex` / `aos opencode` / `aos pi` `[args]` | Leases a fresh worktree from the project's treehouse pool and opens the agent's interactive interface in it. See "Worktrees". |
 | `aos claude --here` / etc. `[args]` | Opens the agent's interactive interface in the current directory, no worktree. |
+| `aos claude --git-init` / etc. `[args]` | Same as aos claude, and in a folder with no .git, makes the repository and first commit without asking. |
 | `aos worktree list` | Lists this project's aos-leased worktrees: id, agent, lease state, branch, clean/dirty, merged/unmerged. A session whose commits are waiting to be imported is imported first (or marked `unsynced` while its agent still runs). |
 | `aos worktree merge <id>` | Imports that session's commits, then merges its branch, locally, into the branch checked out in the project's main checkout, whichever of its worktrees you run the command from. |
 | `aos worktree rm <id> [--force]` | (Also spelled `remove`.) Returns the lease, removes the session's git directory and deletes the branch. Imports the session's commits first, and refuses while an `aos` process is still running an agent in it (even `--force` cannot override a live launcher), or on uncommitted changes or a branch not yet merged into the main checkout's current branch, unless `--force`. Removal also refuses while a container from an earlier launch of that worktree still exists on the Docker daemon recorded with the lease (or while that daemon's state cannot be confirmed); restore that endpoint and stop the container there to proceed, or use `--force` to discard the lease without confirming Docker state, accepting that a surviving container could still write to the folder. Run from the main checkout or any of its worktrees, it checks against the main checkout. A worktree whose treehouse lease already ended outside `aos` is left alone, since its folder may now belong to another session; only its record and branch are removed. |
