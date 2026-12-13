@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { after, describe, test } from "node:test";
 import { AGENT_SPECS, type AgentPin, type AgentSpec } from "../src/agents.ts";
 import { DOCKER_CONTEXT_DIR } from "../src/docker.ts";
@@ -12,20 +11,22 @@ import {
   assertSafeTarget,
   dropKeys,
   formatAgentPlan,
-  assertStagingRootSafe,
+  CONTAINER_WRITER_SCRIPT,
+  buildWriterManifest,
+  hostImportDeps,
+  isConfirmedGone,
   mountsIncludeAgent,
   parseHostVersion,
   planAgentImport,
   rewriteForContainer,
   runHostImport,
-  stageImportFiles,
-  sweepStaleStages,
-  withStagedImport,
   stripJsonc,
   MAX_FILE_BYTES,
   type HostImportOptions,
 } from "../src/hostImport.ts";
 import type { HostContext } from "../src/hostReuseSpec.ts";
+import { imageLabels } from "../src/image.ts";
+import type { PlannedFile } from "../src/hostImport.ts";
 import { aosPaths } from "../src/paths.ts";
 import { fileMode } from "./helpers.ts";
 
@@ -44,18 +45,12 @@ function specByName(name: string): AgentSpec {
   return AGENT_SPECS.find((s) => s.name === name)!;
 }
 
-/** Runs the real container writer script on the host against a fake state tree. */
-function runWriter(files: readonly import("../src/hostImport.ts").PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): { written: number; backedUp: number } {
-  const stagingRoot = mkdtempSync(join(base, "staging-"));
-  const stagedDir = stageImportFiles(files, backupRel, stagingRoot);
-  try {
-    const result = spawnSync(process.execPath, [join(stagedDir, "writer.mjs"), stagedDir, stateDir], { encoding: "utf8" });
-    if (result.status !== 0) throw new Error((result.stderr || result.stdout).trim());
-    return JSON.parse(result.stdout.trim().split("\n").pop()!) as { written: number; backedUp: number };
-  } finally {
-    rmSync(stagedDir, { recursive: true, force: true });
-    rmSync(stagingRoot, { recursive: true, force: true });
-  }
+/** Runs the real container writer script on the host against a fake state tree, manifest on stdin. */
+function runWriter(files: readonly PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): { written: number; backedUp: number } {
+  const manifest = buildWriterManifest(files, backupRel);
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir], { input: manifest, encoding: "utf8" });
+  if (result.status !== 0) throw new Error((result.stderr || result.stdout || "").trim());
+  return JSON.parse(result.stdout.trim().split("\n").pop()!) as { written: number; backedUp: number };
 }
 
 describe("parseHostVersion", () => {
@@ -166,6 +161,16 @@ describe("rewriteForContainer", () => {
     const parsed = JSON.parse(result.text) as { hooks: Record<string, { hooks: { command: string }[] }[]> };
     assert.equal(parsed.hooks.PreToolUse![0]!.hooks[0]!.command, "/bin/bash http://localhost:9/x | tee /Users/u/.claude/hooks/y");
     assert.ok(result.changes.some((c) => c.includes("shell syntax")));
+  });
+
+  test("a command field tokenizes regardless of its first argument shape", () => {
+    const rewrites = [{ from: "/Users/u/.claude", to: "/home/agent/.claude" }];
+    const json = JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ command: "/usr/bin/printf %s /Users/u/.claude/hooks/flag" }] }] } });
+    const result = rewriteForContainer(json, rewrites, "/Users/u", "json");
+    assert.match(result.text, /\/home\/agent\/.claude\/hooks\/flag/);
+    const plain = JSON.stringify({ note: "/usr/bin/printf %s /Users/u/.claude/hooks/flag" });
+    const plainResult = rewriteForContainer(plain, rewrites, "/Users/u", "json");
+    assert.match(plainResult.text, /\/Users\/u\/.claude\/hooks\/flag/);
   });
 
   test("mountsIncludeAgent matches the agent tree and its subdirectories only", () => {
@@ -487,63 +492,93 @@ describe("formatAgentPlan", () => {
   });
 });
 
-describe("staging root safety", () => {
-  test("an overlap with a mount source is refused", () => {
-    const root = join(base, "stage-overlap");
-    mkdirSync(join(root, "secrets"), { recursive: true });
-    const paths = { ...aosPaths(root), projects: join(root, "import-staging", "proj") };
-    assert.throws(() => assertStagingRootSafe(paths), /staging.*overlaps/);
+describe("writer manifest and docker cleanup", () => {
+  function runWriterRaw(manifest: string, stateDir: string): { status: number | null; stderr: string } {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir], { input: manifest, encoding: "utf8" });
+    return { status: result.status, stderr: result.stderr ?? "" };
+  }
+
+  test("the writer refuses unsafe manifest targets and modes before writing", () => {
+    const stateDir = join(base, "manifest-state");
+    mkdirSync(stateDir, { recursive: true });
+    const bad: unknown[] = [
+      { backupDir: ".aos-backup/x", entries: [{ target: "../evil.txt", mode: 384, contentBase64: "aGk=" }] },
+      { backupDir: ".aos-backup/x", entries: [{ target: "/abs.txt", mode: 384, contentBase64: "aGk=" }] },
+      { backupDir: ".aos-backup/x", entries: [{ target: "ok.txt", mode: 420, contentBase64: "aGk=" }] },
+      { backupDir: ".aos-backup/x", entries: [{ target: "ok.txt", mode: 384, contentBase64: "not base64!!" }] },
+      { backupDir: "../outside", entries: [{ target: "ok.txt", mode: 384, contentBase64: "aGk=" }] },
+    ];
+    for (const manifest of bad) {
+      const result = runWriterRaw(JSON.stringify(manifest), stateDir);
+      assert.notEqual(result.status, 0, JSON.stringify(manifest));
+    }
+    assert.deepEqual(readdirSync(stateDir), []);
+    assert.equal(existsSync(join(base, "evil.txt")), false);
   });
 
-  test("a symlinked staging root is refused", () => {
-    const root = join(base, "stage-link");
-    mkdirSync(join(root, "secrets"), { recursive: true });
-    const outside = join(base, "stage-link-outside");
-    mkdirSync(outside, { recursive: true });
-    symlinkSync(outside, join(root, "import-staging"), "dir");
-    assert.throws(() => assertStagingRootSafe(aosPaths(root)), /symlink/);
+  test("a large file round-trips through the manifest unchanged", () => {
+    const stateDir = join(base, "manifest-large");
+    mkdirSync(stateDir, { recursive: true });
+    const content = Buffer.alloc(5 * 1024 * 1024, 0x61);
+    const manifest = JSON.stringify({ backupDir: ".aos-backup/x", entries: [{ target: "big.bin", mode: 384, contentBase64: content.toString("base64") }] });
+    const result = runWriterRaw(manifest, stateDir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(readFileSync(join(stateDir, "big.bin")).equals(content));
+    assert.equal(fileMode(join(stateDir, "big.bin")), 0o600);
   });
 
-  test("stale stage directories are swept, fresh ones kept", () => {
-    const stagingRoot = join(base, "stage-sweep");
-    mkdirSync(join(stagingRoot, "stage-old"), { recursive: true });
-    mkdirSync(join(stagingRoot, "stage-fresh"), { recursive: true });
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    utimesSync(join(stagingRoot, "stage-old"), twoHoursAgo, twoHoursAgo);
-    sweepStaleStages(stagingRoot);
-    assert.equal(existsSync(join(stagingRoot, "stage-old")), false);
-    assert.equal(existsSync(join(stagingRoot, "stage-fresh")), true);
+  test("isConfirmedGone requires a positive no-such-object answer", () => {
+    assert.equal(isConfirmedGone(false, "Error response from daemon: No such object: abc"), true);
+    assert.equal(isConfirmedGone(false, "failed to connect to the docker API"), false);
+    assert.equal(isConfirmedGone(true, ""), false);
   });
 
-  test("SIGINT removes the staged directory through the exit cleanup", async () => {
-    const stagingRoot = join(base, "stage-int");
-    mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
-    const srcPath = fileURLToPath(new URL("../src/hostImport.ts", import.meta.url));
-    const script = [
-      `import { withStagedImport } from "file://${srcPath}";`,
-      `const file = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("hi"), executable: false };`,
-      `await withStagedImport([file], ".aos-backup/test", ${JSON.stringify(stagingRoot)}, async (dir) => {`,
-      `  console.log(dir);`,
-      `  await new Promise((r) => setTimeout(r, 60000));`,
-      `});`,
+  test("a failed writer is removed by name, and unconfirmed removal is reported", async () => {
+    const { paths } = fakeHome("fakedocker");
+    const agentDir = join(paths.secrets, "claude");
+    mkdirSync(agentDir, { recursive: true });
+    const fakeDir = mkdtempSync(join(base, "fakebin-"));
+    const labels = imageLabels(["claude", "codex", "opencode", "pi"]);
+    const uidGid = `${process.getuid!()}:${process.getgid!()}`;
+    const fakeScript = [
+      "#!/usr/bin/env node",
+      'const fs = require("node:fs");',
+      "let args = process.argv.slice(2);",
+      'if (args[0] === "--context") args = args.slice(2);',
+      "const mode = process.env.FAKE_DOCKER_MODE;",
+      'if (args.includes("context")) process.exit(1);',
+      'if (args[0] === "image") { console.log(JSON.stringify({ Id: "sha256:fake000", Config: { User: ' + JSON.stringify(uidGid) + ", Labels: " + JSON.stringify(labels) + " } })); process.exit(0); }",
+      'if (args.includes("run")) { try { fs.readFileSync(0); } catch {} fs.writeFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args)); process.stderr.write("aos-host-import-writer: boom\\n"); process.exit(1); }',
+      'if (args.includes("rm")) process.exit(0);',
+      'if (args[0] === "inspect") { if (mode === "unknown") process.stderr.write("failed to connect to the docker API\\n"); else process.stderr.write("Error response from daemon: No such object\\n"); process.exit(1); }',
+      "process.exit(0);",
     ].join("\n");
-    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
-    const stagedDir = await new Promise<string>((resolve, reject) => {
-      let buffer = "";
-      child.stdout.on("data", (chunk) => {
-        buffer += chunk.toString();
-        const line = buffer.split("\n").find(Boolean);
-        if (line !== undefined) resolve(line.trim());
-      });
-      child.on("error", reject);
-      setTimeout(() => reject(new Error("child did not report a stage dir")), 10_000);
-    });
-    assert.equal(existsSync(stagedDir), true);
-    child.kill("SIGINT");
-    await new Promise((resolve) => child.on("exit", resolve));
-    assert.equal(existsSync(stagedDir), false);
+    const fakePath = join(fakeDir, "docker");
+    writeFileSync(fakePath, fakeScript);
+    chmodSync(fakePath, 0o755);
+    const logPath = join(fakeDir, "run-args.json");
+    const file: PlannedFile = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("hi"), executable: false };
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = `${fakeDir}:${originalPath ?? ""}`;
+      process.env.FAKE_DOCKER_LOG = logPath;
+      const deps = hostImportDeps(paths, {});
+      process.env.FAKE_DOCKER_MODE = "gone";
+      await assert.rejects(() => deps.writeFiles([file], agentDir, ".aos-backup/x"), /boom/);
+      const runArgs = JSON.parse(readFileSync(logPath, "utf8")) as string[];
+      assert.ok(runArgs.some((a) => a.startsWith("aos-host-import-")), "writer container is named");
+      assert.ok(!runArgs.some((a) => a === "-v"), "writer uses --mount binds, not -v");
+      process.env.FAKE_DOCKER_MODE = "unknown";
+      await assert.rejects(() => deps.writeFiles([file], agentDir, ".aos-backup/x"), /could not be confirmed stopped/);
+    } finally {
+      process.env.PATH = originalPath;
+      delete process.env.FAKE_DOCKER_MODE;
+      delete process.env.FAKE_DOCKER_LOG;
+    }
+    assert.equal(existsSync(join(paths.root, "import-staging")), false);
   });
 });
+
 
 describe("registry hostReuse data", () => {
   test("targets sit under state mounts, rewrites land on sandbox paths, version command matches", () => {
@@ -644,6 +679,7 @@ describe("runHostImport", () => {
     assert.equal(existsSync(join(ctx.agentDir("claude"), ".credentials.json")), false);
     assert.equal(existsSync(join(ctx.agentDir("pi"), "auth.json")), false);
     assert.match(readFileSync(join(ctx.agentDir("pi"), "models.json"), "utf8"), /host\.docker\.internal:1234/);
+    assert.equal(existsSync(join(ctx.paths.root, "import-staging")), false);
   });
 
   test("version Yes for two agents rebuilds exactly once with both pins and returns its status", async () => {

@@ -219,8 +219,8 @@ replaced only after its replacement is fully written. Large items (over 2000 fil
 100 MB, or single files over 10 MB) are listed as not copied. Symlinks in the Mac config are not followed: a
 linked file or directory is listed as not copied (by its path in the tree), so a login file linked into a skill
 directory can never ride along with a config copy. A hard-linked file is refused the same way. The host never
-writes into the agent state tree directly: planned files are staged in a private temporary directory, and a
-short-lived container with no network copies the backups and atomically replaces the live files inside the
+writes into the agent state tree directly: vetted files are passed to a short-lived container on stdin (no
+staging directory anywhere), and it copies the backups and atomically replaces the live files inside the
 state mount. If a session for the agent is still running when the copy starts, the import refuses; Docker must
 be reachable for the check and for the write container. The import also refuses an `AOS_ROOT` inside the install's
 `docker/` build context, so imported logins can never be sent to the Docker daemon as build context.

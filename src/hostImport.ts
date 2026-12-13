@@ -248,11 +248,14 @@ function stripTokenQuotes(text: string): string {
 }
 
 /** Index of the executable token in a simple command, or -1 when the value is a plain path. */
-function commandExecutableIndex(tokens: readonly CommandToken[]): number {
+function commandExecutableIndex(tokens: readonly CommandToken[], asCommandField = false): number {
   let i = 0;
   while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!.text)) i++;
   if (i >= tokens.length) return -1;
   const first = stripTokenQuotes(tokens[i]!.text);
+  // A config field that is known to hold a command (a hook "command" key) is a
+  // command whatever its first argument looks like.
+  if (asCommandField) return i;
   const base = first.slice(first.lastIndexOf("/") + 1);
   if (base === "env") {
     let j = i + 1;
@@ -280,6 +283,7 @@ function rewritePaths(
   rewrites: readonly HostPathRewrite[],
   addChange: (line: string) => void,
   keyPath: readonly string[] = [],
+  asCommandField = false,
 ): string {
   const sorted = [...rewrites]
     .map((r) => ({ from: normalizePrefix(r.from), to: r.to }))
@@ -312,7 +316,7 @@ function rewritePaths(
 
   const { tokens, shellSyntax } = tokenizeCommand(value);
   if (value.startsWith("/")) {
-    const execIndex = tokens.length > 1 ? commandExecutableIndex(tokens) : -1;
+    const execIndex = tokens.length > 1 ? commandExecutableIndex(tokens, asCommandField) : -1;
     if (execIndex >= 0) {
       if (shellSyntax) {
         warnShellSyntax();
@@ -418,7 +422,7 @@ function rewriteConfigString(
     );
     return value;
   }
-  return rewritePaths(rewriteUrls(value, addChange), rewrites, addChange, keyPath);
+  return rewritePaths(rewriteUrls(value, addChange), rewrites, addChange, keyPath, keyPath[keyPath.length - 1] === "command");
 }
 
 export function rewriteForContainer(
@@ -1284,18 +1288,16 @@ export function ensureDirInside(root: string, dir: string): void {
 
 /**
  * The in-container writer. It runs as a short-lived script (the image's node) in a
- * throwaway container that mounts the staged directory read-only and the agent state
- * directory read-write. Every write to agent state happens in there, never from the
- * host, so a symlink planted in the state tree can only redirect the container
- * inside its own mounts. The manifest lists target, staged file, mode and merge keys;
- * the writer validates the whole batch before writing anything.
+ * throwaway container that mounts only the agent state directory read-write and
+ * receives the whole batch on stdin as one JSON manifest of {target, mode,
+ * contentBase64, mergeKeys?} entries. No file is ever staged on disk on either
+ * side. The writer validates every relative target before writing anything.
  */
 export const CONTAINER_WRITER_SCRIPT = `
 import { closeSync, constants, fchmodSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
-const stagedDir = process.argv[2];
-const stateDir = process.argv[3];
+const stateDir = process.argv.at(-1);
 function fail(message) { process.stderr.write("aos-host-import-writer: " + message + "\\n"); process.exit(1); }
 function isPlainObject(v) { return typeof v === "object" && v !== null && !Array.isArray(v); }
 function safeTarget(t) {
@@ -1369,11 +1371,11 @@ function mergeBytes(dest, content, mergeKeys) {
   return Buffer.from(JSON.stringify(merged, null, 2) + "\\n", "utf8");
 }
 let manifest;
-try { manifest = JSON.parse(readFileSync(join(stagedDir, "manifest.json"), "utf8")); } catch (e) { fail("could not read the writer manifest: " + e.message); }
+try { manifest = JSON.parse(readFileSync(0, "utf8")); } catch (e) { fail("could not read the writer manifest from stdin: " + e.message); }
 if (!safeTarget(manifest.backupDir) || !Array.isArray(manifest.entries)) fail("the writer manifest is malformed");
 const prepared = [];
 for (const entry of manifest.entries) {
-  if (!safeTarget(entry.target) || typeof entry.file !== "string" || entry.file.split("/").includes("..")) fail("unsafe entry in the writer manifest");
+  if (!safeTarget(entry.target) || (entry.mode !== 384 && entry.mode !== 448) || typeof entry.contentBase64 !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(entry.contentBase64) || entry.contentBase64.length % 4 !== 0) fail("unsafe entry in the writer manifest");
   const dest = join(stateDir, entry.target);
   const backupDest = join(stateDir, manifest.backupDir, entry.target);
   try {
@@ -1381,7 +1383,7 @@ for (const entry of manifest.entries) {
     checkComponentsInside(stateDir, dirname(backupDest));
     const existing = lstatSync(dest, { throwIfNoEntry: false });
     if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile())) throw new Error(dest + " is a symlink or not a regular file");
-    const stagedBytes = readNoFollow(join(stagedDir, entry.file));
+    const stagedBytes = Buffer.from(entry.contentBase64, "base64");
     const finalBytes = entry.mergeKeys ? mergeBytes(dest, stagedBytes, entry.mergeKeys) : stagedBytes;
     if (existing !== undefined && !readNoFollow(dest).equals(finalBytes) && lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) {
       throw new Error(backupDest + " already exists, so aos will not overwrite it");
@@ -1446,139 +1448,27 @@ function readDeferredSource(file: PlannedFile): Buffer {
   }
 }
 
-/** The fixed host-only staging root inside the state root. No container mounts it. */
-export function stagingRootFor(paths: AosPaths): string {
-  return join(paths.root, "import-staging");
-}
-
 /**
- * Asserts the staging root is safe to use: no symlink on the way from AOS_ROOT,
- * and no overlap with any mount source aos uses (agent state, projects, gitdirs,
- * run dirs, tool dirs) or with the Docker build context (checked separately
- * for the root itself). Read-only: creates nothing.
+ * Builds the stdin manifest for the writer container: one JSON document of
+ * {target, mode, contentBase64, mergeKeys?} entries. Contents travel only in
+ * this payload: never on disk, never in argv or env, never in logs.
  */
-export function assertStagingRootSafe(paths: AosPaths): void {
-  const stagingRoot = stagingRootFor(paths);
-  const rootStat = lstatSync(paths.root, { throwIfNoEntry: false });
-  if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new AosError(`${paths.root} is missing, a symlink, or not a directory, so aos will not stage imports there.`);
-  }
-  const stageStat = lstatSync(stagingRoot, { throwIfNoEntry: false });
-  if (stageStat !== undefined && (stageStat.isSymbolicLink() || !stageStat.isDirectory())) {
-    throw new AosError(`${stagingRoot} is a symlink or not a directory, so aos will not stage imports there. Remove it and run again.`);
-  }
-  const stageReal = canonicalPath(stagingRoot);
-  const mountRoots: [string, string][] = [
-    ["agent state (secrets)", paths.secrets],
-    ["projects", paths.projects],
-    ["session git directories", paths.gitdirs],
-    ["launch run state", paths.run],
-    ["developer tools", paths.developerTools],
-    ["treehouse pool", paths.treehouse],
-    ["worktree registry", paths.worktrees],
-    ["aos binaries", paths.bin],
-    ["GitHub repo pins", paths.githubRepos],
-  ];
-  for (const [label, mountRoot] of mountRoots) {
-    const real = canonicalPath(mountRoot);
-    if (stageReal === real || stageReal.startsWith(real + sep) || real.startsWith(stageReal + sep)) {
-      throw new AosError(`The import staging directory ${stagingRoot} overlaps ${label} (${mountRoot}), so aos will not stage imports there.`);
-    }
-  }
+export function buildWriterManifest(files: readonly PlannedFile[], backupDirRel: string): string {
+  const entries = files.map((file) => {
+    const content = file.deferred === true ? readDeferredSource(file) : file.content;
+    return {
+      target: file.target,
+      mode: file.executable ? 0o700 : 0o600,
+      ...(file.mergeKeys !== undefined ? { mergeKeys: file.mergeKeys } : {}),
+      contentBase64: content.toString("base64"),
+    };
+  });
+  return JSON.stringify({ backupDir: backupDirRel, entries });
 }
 
-const STALE_STAGE_MS = 60 * 60 * 1000;
-
-/** Removes stage-* directories left behind by a hard-killed import (older than one hour). */
-export function sweepStaleStages(stagingRoot: string): void {
-  let names: string[];
-  try {
-    names = readdirSync(stagingRoot);
-  } catch {
-    return;
-  }
-  for (const name of names) {
-    if (!name.startsWith("stage-")) continue;
-    const path = join(stagingRoot, name);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink() && Date.now() - stat.mtimeMs > STALE_STAGE_MS) {
-      rmSync(path, { recursive: true, force: true });
-    }
-  }
-}
-
-/** Creates (or verifies) the staging root at mode 0700 after consent, then sweeps stale stages. */
-function ensureStagingRoot(paths: AosPaths): string {
-  assertStagingRootSafe(paths);
-  const stagingRoot = stagingRootFor(paths);
-  try {
-    mkdirSync(stagingRoot, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const raced = lstatSync(stagingRoot);
-    if (raced.isSymbolicLink() || !raced.isDirectory()) {
-      throw new AosError(`${stagingRoot} is a symlink or not a directory, so aos will not stage imports there. Remove it and run again.`);
-    }
-  }
-  const fd = openSync(stagingRoot, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
-  try {
-    fchmodSync(fd, 0o700);
-  } finally {
-    closeSync(fd);
-  }
-  sweepStaleStages(stagingRoot);
-  return stagingRoot;
-}
-
-/**
- * Stages planned files into a fresh directory under the staging root, runs `run`
- * with its path, and removes the directory afterwards, including on SIGINT or
- * SIGTERM (via the process exit cleanup) and on ordinary return. A hard kill
- * (SIGKILL) cannot run cleanup; stale stages are swept on the next import.
- */
-export async function withStagedImport<T>(
-  files: readonly PlannedFile[],
-  backupDirRel: string,
-  stagingRoot: string,
-  run: (stagedDir: string) => Promise<T> | T,
-): Promise<T> {
-  const dir = stageImportFiles(files, backupDirRel, stagingRoot);
-  const detach = cleanupOnExit(() => rmSync(dir, { recursive: true, force: true }));
-  try {
-    return await run(dir);
-  } finally {
-    detach();
-  }
-}
-
-/**
- * Stages planned files into a fresh directory under the staging root (mode 0700),
- * with a manifest and the writer script. The directory is mounted read-only
- * into the write container and removed afterwards; no container mounts it
- * read-write or otherwise.
- */
-export function stageImportFiles(files: readonly PlannedFile[], backupDirRel: string, stagingRoot: string): string {
-  const dir = mkdtempSync(join(stagingRoot, "stage-"));
-  try {
-    mkdirSync(join(dir, "files"), { mode: 0o700 });
-    const entries = files.map((file, index) => {
-      const content = file.deferred === true ? readDeferredSource(file) : file.content;
-      const stagedName = `files/${index}`;
-      writeFileSync(join(dir, stagedName), content, { mode: file.executable ? 0o700 : 0o600, flag: "wx" });
-      return {
-        target: file.target,
-        file: stagedName,
-        mode: file.executable ? 0o700 : 0o600,
-        ...(file.mergeKeys !== undefined ? { mergeKeys: file.mergeKeys } : {}),
-      };
-    });
-    writeFileSync(join(dir, "manifest.json"), `${JSON.stringify({ backupDir: backupDirRel, entries })}\n`, { mode: 0o600, flag: "wx" });
-    writeFileSync(join(dir, "writer.mjs"), `${CONTAINER_WRITER_SCRIPT}\n`, { mode: 0o600, flag: "wx" });
-    return dir;
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
+/** True only when Docker positively confirms the container is gone (a "no such object" inspect). */
+export function isConfirmedGone(inspectOk: boolean, stderr: string): boolean {
+  return !inspectOk && /no such (object|container)/i.test(stderr);
 }
 
 /** Pure mount check behind the running-session refusal. */
@@ -1622,34 +1512,47 @@ export function assertNoRunningSessionFor(agentDir: string): void {
   }
 }
 
-function runWriterInDocker(stagedDir: string, agentDir: string): { written: number; backedUp: number } {
+function runWriterInDocker(files: readonly PlannedFile[], agentDir: string, backupDirRel: string): { written: number; backedUp: number } {
   // The same validated image reference launches use: the immutable ID of the
   // image built from this aos version for this Mac user, never the mutable tag.
   const ready = assertImageReady(hostIds());
   const ids = hostIds();
   const name = `aos-host-import-${process.pid}-${randomBytes(4).toString("hex")}`;
-  const result = spawnSync(
-    "docker",
-    [
-      ...dockerSelectionArgs(),
-      "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-      ...PROXY_ENV_NAMES.flatMap((name2) => ["--env", `${name2}=`]),
-      "--name", name,
-      "--user", `${ids.uid}:${ids.gid}`,
-      "--mount", mountSpec({ hostPath: stagedDir, sandboxPath: "/staged", readonly: true }),
-      "--mount", mountSpec({ hostPath: canonicalPath(agentDir), sandboxPath: "/state" }),
-      "--entrypoint", "node",
-      ready.id, "/staged/writer.mjs", "/staged", "/state",
-    ],
-    { encoding: "utf8", timeout: 600_000, maxBuffer: 10 * 1024 * 1024 },
-  );
-  const lastLine = result.stdout.trim().split("\n").filter(Boolean).pop() ?? "";
+  const manifest = buildWriterManifest(files, backupDirRel);
+  // On SIGINT/SIGTERM the named writer is removed by the exit cleanup; a timed-out
+  // or killed Docker client alone does not prove the container stopped.
+  const detach = cleanupOnExit(() => {
+    try {
+      dockerSync(["rm", "-f", name]);
+    } catch {
+      // Best effort: the result handling below reports what could not be confirmed.
+    }
+  });
+  let result: { stdout: string; stderr: string; status: number | null; error?: Error };
+  try {
+    result = spawnSync(
+      "docker",
+      [
+        ...dockerSelectionArgs(),
+        "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        ...PROXY_ENV_NAMES.flatMap((proxyName) => ["--env", `${proxyName}=`]),
+        "--name", name,
+        "--user", `${ids.uid}:${ids.gid}`,
+        "--mount", mountSpec({ hostPath: canonicalPath(agentDir), sandboxPath: "/state" }),
+        "--entrypoint", "node",
+        ready.id, "--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, "/state",
+      ],
+      { encoding: "utf8", input: manifest, timeout: 600_000, maxBuffer: 10 * 1024 * 1024 },
+    );
+  } finally {
+    detach();
+  }
+  const lastLine = (result.stdout ?? "").trim().split("\n").filter(Boolean).pop() ?? "";
   if (result.error !== undefined || result.status !== 0) {
-    // A timed-out or killed Docker client does not prove the container stopped:
-    // remove the named writer explicitly and say so if that cannot be confirmed.
     dockerSync(["rm", "-f", name]);
-    const gone = !dockerSync(["inspect", name]).ok;
-    const detail = (result.stderr.trim() || lastLine || result.error?.message || "docker failed").split("\n").slice(0, 3).join(" ");
+    const inspected = dockerSync(["inspect", name]);
+    const gone = isConfirmedGone(inspected.ok, inspected.stderr);
+    const detail = ((result.stderr ?? "").trim() || lastLine || result.error?.message || "docker failed").split("\n").slice(0, 3).join(" ");
     const cleanupNote = gone ? "" : ` The writer container ${name} could not be confirmed stopped; remove it by hand.`;
     throw new AosError(`Writing the imported files into ${agentDir} failed: ${detail}${cleanupNote}`);
   }
@@ -1683,7 +1586,6 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
   const { paths, host, specs, ask, log } = options;
   assertStateOutsideDockerContext(paths);
   assertInitialised(paths);
-  assertStagingRootSafe(paths);
   log("Reuse the agents installed on this Mac.");
   log('Nothing is copied or changed until you answer "y". Every question defaults to No.');
   const pins = options.currentPins();
@@ -1791,10 +1693,7 @@ export function hostImportDeps(paths: AosPaths, hostEnv: NodeJS.ProcessEnv): Omi
     npmHasVersion: (pkg, version) => npmHasVersion(pkg, version, hostEnv),
     imageBuilt: () => imageConfig() !== undefined,
     assertNoRunningSession: (agentDir) => assertNoRunningSessionFor(agentDir),
-    writeFiles: async (files, agentDir, backupDirRel) => {
-      const stagingRoot = ensureStagingRoot(paths);
-      return withStagedImport(files, backupDirRel, stagingRoot, (stagedDir) => runWriterInDocker(stagedDir, agentDir));
-    },
+    writeFiles: async (files, agentDir, backupDirRel) => runWriterInDocker(files, agentDir, backupDirRel),
     pinAndRebuild: (updates) => buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates }),
     currentPins: () => readAgentPins(),
     now: () => new Date(),

@@ -21,8 +21,8 @@ import { hostImportDeps, runHostImport } from "./hostImport.ts";
 
 const USAGE = `Usage: aos <command>
 
-  aos init                            Create AOS_ROOT (default ~/AgenticOS) with secrets/ and an optional projects/, then
-                                      offer to reuse the agents on this Mac
+  aos init                            Create AOS_ROOT (default ~/AgenticOS) with secrets/ and an optional projects/;
+                                      prints the follow-up image build and host import commands
   aos host import [agent ...]         Offer to pin each agent to the version on this Mac and copy its
                                       Mac config (and, after a separate question, its login) into secrets/
   aos doctor [--clean]                Check Docker, the aos-dev image, and per-agent secrets;
