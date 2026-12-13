@@ -123,6 +123,7 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
   const developerTools = join(paths.developerTools, toolchain);
   mkdirSync(developerTools, { recursive: true });
   mkdirSync(join(developerTools, "bin"), { recursive: true });
+  progress.phase("checks");
   await ensureCommittedRepo({
     cwd: options.cwd,
     agentName: spec.name,
