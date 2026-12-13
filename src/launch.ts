@@ -124,15 +124,19 @@ async function runLaunch(spec: AgentSpec, rawArgs: readonly string[], options: L
   mkdirSync(developerTools, { recursive: true });
   mkdirSync(join(developerTools, "bin"), { recursive: true });
   progress.phase("checks");
-  await ensureCommittedRepo({
-    cwd: options.cwd,
-    agentName: spec.name,
-    gitInit,
-    interactive: process.stdin.isTTY === true && process.stderr.isTTY === true,
-    paths,
-    confirm: confirmPrompt,
-    log: (line) => console.error(line),
-  });
+  // The bootstrap prints a file summary and prompts on the terminal: run it with the
+  // spinner fully quiet (line cleared, no redraws) and resume rendering afterwards.
+  await progress.runInteractive(() =>
+    ensureCommittedRepo({
+      cwd: options.cwd,
+      agentName: spec.name,
+      gitInit,
+      interactive: process.stdin.isTTY === true && process.stderr.isTTY === true,
+      paths,
+      confirm: confirmPrompt,
+      log: (line) => console.error(line),
+    }),
+  );
   const project = locateProject(options.cwd);
   assertCommittedGitRepo(project);
   assertProjectOutsideHome(project.root);

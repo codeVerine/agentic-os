@@ -154,6 +154,8 @@ describe("launch progress pure parts", () => {
       seq: 3,
     });
     assert.deepEqual(parseProgressMessage('{"type":"stop"}'), { type: "stop" });
+    assert.deepEqual(parseProgressMessage('{"type":"suspend"}'), { type: "suspend" });
+    assert.deepEqual(parseProgressMessage('{"type":"resume"}'), { type: "resume" });
     for (const line of [
       "not json",
       "null",
@@ -708,6 +710,35 @@ describe("launch progress controller", () => {
     assert.equal(occurrences(result.stderr, "aos: heartbeat warning"), 1, result.stderr);
     assert.ok(tailAfterClear(result.stderr).startsWith("aos: heartbeat warning\nafter-stop\n"), JSON.stringify(tailAfterClear(result.stderr)));
     assert.ok(result.stderr.endsWith("after-stop\n"), JSON.stringify(result.stderr.slice(-60)));
+  });
+
+  // Suspend/resume ordering: the line clears before interactive output, nothing draws
+  // while the step runs, and the spinner resumes in the same phase afterwards.
+  test("runInteractive quiets the spinner during the step and resumes after", () => {
+    const result = runScript(
+      [
+        `import { startLaunchProgress } from ${JSON.stringify(progressModule)};`,
+        `const p = startLaunchProgress({ enabled: true });`,
+        `p.phase("container");`,
+        `await new Promise((resolve) => setTimeout(resolve, 600));`,
+        `await p.runInteractive(async () => {`,
+        `  console.error("aos: prompt line");`,
+        `  await new Promise((resolve) => setTimeout(resolve, 450));`,
+        `  console.error("aos: answer handled");`,
+        `});`,
+        `await new Promise((resolve) => setTimeout(resolve, 400));`,
+        `await p.stop();`,
+        `console.error("done");`,
+      ].join("\n"),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(occurrences(result.stderr, "aos: prompt line\n"), 1, result.stderr);
+    const promptAt = result.stderr.indexOf("aos: prompt line");
+    assert.ok(result.stderr.slice(0, promptAt).endsWith(CLEAR_LINE), "line cleared immediately before prompt output");
+    const duringStep = result.stderr.slice(promptAt, result.stderr.indexOf("aos: answer handled"));
+    assert.ok(!duringStep.includes("starting the container"), `no frame drawn during step: ${JSON.stringify(duringStep)}`);
+    assert.ok(result.stderr.lastIndexOf("aos: starting the container") > result.stderr.indexOf("aos: answer handled"), "spinner resumes in same phase after step");
+    assert.ok(result.stderr.endsWith(CLEAR_LINE + "done\n"), JSON.stringify(result.stderr.slice(-60)));
   });
 
   // say() resolves only after the child confirms the warning was printed.

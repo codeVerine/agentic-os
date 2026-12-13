@@ -9,6 +9,8 @@ export type LaunchPhase = (typeof LAUNCH_PHASES)[number];
 export type ProgressMessage =
   | { readonly type: "phase"; readonly phase: LaunchPhase }
   | { readonly type: "note"; readonly stream: "stdout" | "stderr"; readonly text: string; readonly seq?: number }
+  | { readonly type: "suspend" }
+  | { readonly type: "resume" }
   | { readonly type: "stop" };
 
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
@@ -68,6 +70,8 @@ export function parseProgressMessage(line: string): ProgressMessage | undefined 
     return { type: "phase", phase: record.phase as LaunchPhase };
   }
   if (record.type === "stop") return { type: "stop" };
+  if (record.type === "suspend") return { type: "suspend" };
+  if (record.type === "resume") return { type: "resume" };
   if (
     record.type === "note" &&
     (record.stream === "stdout" || record.stream === "stderr") &&
@@ -105,6 +109,12 @@ export interface LaunchProgress {
    */
   flushAfterCleanup(): void;
   /**
+   * Runs an interactive step (a prompt, its output, user typing) with the spinner fully
+   * quiet: rendering stops and the line clears first, output during the step goes direct,
+   * and the spinner resumes in the same phase afterwards. Bounded if the child stalls.
+   */
+  runInteractive<T>(step: () => Promise<T>): Promise<T>;
+  /**
    * Lets the child clear its line and confirm it will write nothing more, restores direct
    * terminal output, then prints anything buffered during the drain. Idempotent (later calls
    * return the first call's promise). Never rejects, and never waits without a bound.
@@ -133,6 +143,7 @@ const NOOP_PROGRESS: LaunchProgress = {
     return Promise.resolve();
   },
   flushAfterCleanup() {},
+  runInteractive: async (step) => step(),
   stop: () => Promise.resolve(),
 };
 
@@ -174,6 +185,9 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     let alive = true;
     let ackReceived = false;
     let draining = false;
+    let suspended = false;
+    let suspending = false;
+    let resolveSuspended: () => void = () => {};
     let resolveAck: () => void = () => {};
     const ackPromise = new Promise<void>((resolve) => {
       resolveAck = resolve;
@@ -260,6 +274,8 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
           if (line === "stopped") {
             ackReceived = true;
             resolveAck();
+          } else if (line === "suspended") {
+            resolveSuspended();
           } else if (line.startsWith("note:")) {
             const seq = Number(line.slice("note:".length));
             const note = pending.get(seq);
@@ -318,10 +334,12 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
               : undefined;
         const direct = (): boolean =>
           Reflect.apply(original, process[stream], [chunk, encodingOrCallback, callback]) as boolean;
+        // While suspended for an interactive step, output goes direct (spinner is quiet).
+        if (suspended && !suspending) return direct();
         // Once stopping, the child will not print again: buffer in order and print direct
         // after its final clear (stop() flushes). The write callback fires now; the text is
         // held in pending, not lost.
-        if (draining || ackReceived) {
+        if (draining || ackReceived || suspending) {
           const seq = ++noteSeq;
           pending.set(seq, { seq, stream, text });
           if (done) process.nextTick(done);
@@ -375,6 +393,48 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
     };
     process.once("exit", guardOnExit);
 
+    const suspendLocal = async (): Promise<void> => {
+      if (ackReceived || suspended || suspending) return;
+      suspending = true;
+      const suspendedAck = new Promise<void>((resolve) => {
+        resolveSuspended = resolve;
+      });
+      send({ type: "suspend" });
+      const outcome = await new Promise<"ack" | "exited" | "timeout">((resolve) => {
+        const timer = setTimeout(() => resolve("timeout"), STOP_TIMEOUT_MS);
+        void suspendedAck.then(() => {
+          clearTimeout(timer);
+          resolve("ack");
+        });
+        void exited.then(() => {
+          clearTimeout(timer);
+          resolve("exited");
+        });
+      });
+      suspending = false;
+      suspended = true;
+      if (outcome === "ack") flushPending();
+      else if (outcome === "timeout") {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+    };
+    const resumeLocal = (): void => {
+      if (!suspended && !suspending) return;
+      suspended = false;
+      suspending = false;
+      if (ackReceived) return;
+      if (!alive) {
+        restore();
+        flushPending();
+        return;
+      }
+      send({ type: "resume" });
+    };
+
     let stopping: Promise<void> | undefined;
     return {
       phase(phase: LaunchPhase): void {
@@ -397,6 +457,14 @@ export function startLaunchProgress(options: LaunchProgressOptions = {}): Launch
           setTimeout(() => flushNote(seq), STOP_TIMEOUT_MS);
           if (!send({ type: "note", stream: "stderr", text: line, seq }, () => flushNote(seq))) flushNote(seq);
         }),
+      async runInteractive<T>(step: () => Promise<T>): Promise<T> {
+        await suspendLocal();
+        try {
+          return await step();
+        } finally {
+          resumeLocal();
+        }
+      },
       flushAfterCleanup(): void {
         if (!guardRestored) return;
         restore();

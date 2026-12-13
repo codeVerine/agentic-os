@@ -32,6 +32,7 @@ let visible = false;
 let drawn = false;
 let stopping = false;
 let stopped = false;
+let suspended = false;
 
 const writeAll = (fd: number, text: string): void => {
   const buffer = Buffer.from(text, "utf8");
@@ -90,7 +91,7 @@ function finish(): void {
 }
 
 function draw(): void {
-  if (!visible || stopping) return;
+  if (!visible || stopping || suspended) return;
   const line = spinnerLine({ phase, startedAt, phaseStartedAt, now: Date.now(), frame, columns: columns() });
   writeTerminal("stderr", (drawn ? CLEAR_LINE : "") + line);
   drawn = true;
@@ -126,7 +127,7 @@ const startTimer = setTimeout(() => {
   visible = true;
   draw();
 }, START_DELAY_MS);
-const frameTimer = setInterval(() => {
+let frameTimer = setInterval(() => {
   frame = (frame + 1) % SPINNER_FRAMES.length;
   draw();
 }, FRAME_INTERVAL_MS);
@@ -140,6 +141,27 @@ lines.on("line", (line) => {
       phase = message.phase;
       phaseStartedAt = Date.now();
     }
+    draw();
+    return;
+  }
+  if (message.type === "suspend") {
+    // Interactive step ahead: stop the timer, clear the line, confirm, write nothing more
+    // until resume. Notes and phases still process, just without drawing.
+    clearTimeout(startTimer);
+    clearInterval(frameTimer);
+    clearFrame();
+    suspended = true;
+    ack("suspended");
+    return;
+  }
+  if (message.type === "resume") {
+    if (!suspended) return;
+    suspended = false;
+    visible = true;
+    frameTimer = setInterval(() => {
+      frame = (frame + 1) % SPINNER_FRAMES.length;
+      draw();
+    }, FRAME_INTERVAL_MS);
     draw();
     return;
   }
