@@ -81,7 +81,7 @@ async function main(argv: readonly string[]): Promise<number> {
   switch (command) {
     case "init": {
       initRoot(paths);
-      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      if (!process.stdin.isTTY || !process.stderr.isTTY) {
         console.log('\nRun "aos host import" in a terminal to reuse the agents installed on this Mac.');
         return 0;
       }
@@ -92,7 +92,7 @@ async function main(argv: readonly string[]): Promise<number> {
       const [sub, ...names] = rest;
       if (sub !== "import") throw new AosError("Usage: aos host import [agent ...]");
       const specs = names.length === 0 ? AGENT_SPECS : [...new Set(names)].map((name) => agentSpec(name));
-      if (!process.stdin.isTTY) throw new AosError("aos host import asks before it copies anything. Run it in a terminal.");
+      if (!process.stdin.isTTY || !process.stderr.isTTY) throw new AosError("aos host import asks before it copies anything. Run it in a terminal.");
       return runHostImport({ ...hostImportDeps(paths, hostEnv), specs });
     }
     case "treehouse": {

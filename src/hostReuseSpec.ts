@@ -14,7 +14,7 @@ export interface HostItem {
   readonly target: string;
   readonly kind: "file" | "dir";
   /** Files only. "json" is needed for dropKeys and jsonKeys. Default "text". */
-  readonly format?: "json" | "toml" | "text";
+  readonly format?: "json" | "jsonc" | "toml" | "text";
   /** Files only. Apply the loopback URL and agent-directory path rewrites. Default false. */
   readonly rewrite?: boolean;
   /**

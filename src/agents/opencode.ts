@@ -51,7 +51,7 @@ export const opencode: AgentSpec = {
         mayHoldSecrets: true,
         dropKeys: ["permission"],
       }),
-      hostFile(opencodeConfigDir, "opencode.jsonc", "config/opencode.jsonc", { rewrite: true, mayHoldSecrets: true }),
+      hostFile(opencodeConfigDir, "opencode.jsonc", "config/opencode.jsonc", { format: "jsonc", rewrite: true, mayHoldSecrets: true, dropKeys: ["permission"] }),
       hostFile(opencodeConfigDir, "AGENTS.md", "config/AGENTS.md"),
       ...opencodeDirs.map((name) => hostDir(opencodeConfigDir, name, `config/${name}`)),
     ],

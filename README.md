@@ -186,7 +186,10 @@ stdout or stderr is not a terminal.
 
 `aos init` offers to reuse the agents installed on this Mac, and `aos host import [agent ...]` does the same later.
 For each agent (claude, codex, opencode and pi) aos shows a plan and asks before it copies or changes anything.
-Every question defaults to No, and nothing is asked or copied without a terminal.
+Every question defaults to No, and nothing is asked or copied without a terminal. The plan and the questions are
+shown on stderr, so both the terminal that asks the questions and the one that shows the plan must be present;
+`aos host import` refuses to run otherwise, and `aos init` without one just prints the hint.
+
 
 - Pin the agent CLI in the image to the version on this Mac, when that version is published on npm. The pin lives
   in `docker/agents.lock.json`. `aos image update` and an aos upgrade reset pins to the aos defaults, so run
@@ -210,8 +213,16 @@ Claude `permissions.defaultMode`, `skipDangerousModePermissionPrompt` and `sandb
 
 The import is one-way: aos only reads the Mac agent directories and never writes to them. Changed files already in
 `secrets/<agent>/` are first moved to `secrets/<agent>/.aos-backup/<stamp>/`. Large items (over 2000 files or
-100 MB, or single files over 10 MB) are listed as not copied. Running sessions keep their old config. Start new
-sessions to use the imported config.
+100 MB, or single files over 10 MB) are listed as not copied. Symlinks in the Mac config are not followed: a
+linked file or directory is listed as not copied (by its path in the tree), so a login file linked into a skill
+directory can never ride along with a config copy. While an aos session is running, aos refuses to write into
+that agent's config at all; stop the session and run again. It also refuses an `AOS_ROOT` inside the install's
+`docker/` build context, so imported logins can never be sent to the Docker daemon as build context.
+
+Re-running the import replaces config changes made since the last import, including entries aos itself added at
+launch (Codex project trust tables, for example), after backing the replaced files up. Launch adds its own
+entries back when a project is launched again. Running sessions keep their old config. Start new sessions to use
+the imported config.
 
 With Docker engines other than Docker Desktop (for example Colima), a server on the Mac that listens only on
 127.0.0.1 can be out of reach at `host.docker.internal`. Make it listen on the Docker gateway address too.
