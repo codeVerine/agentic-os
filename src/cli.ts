@@ -18,7 +18,6 @@ import { mainCheckout } from "./git.ts";
 import { locateProject } from "./paths.ts";
 import { worktreeCommand } from "./worktreeCli.ts";
 import { hostImportDeps, runHostImport } from "./hostImport.ts";
-import { withLiveSession } from "./sessionLock.ts";
 
 const USAGE = `Usage: aos <command>
 
@@ -77,7 +76,7 @@ async function main(argv: readonly string[]): Promise<number> {
     return command === undefined ? 1 : 0;
   }
   if (isAgentName(command)) {
-    return withLiveSession(paths.secrets, () => launchAgent(agentSpec(command), rest, { paths, cwd: process.cwd(), hostEnv }));
+    return launchAgent(agentSpec(command), rest, { paths, cwd: process.cwd(), hostEnv });
   }
   switch (command) {
     case "init": {
@@ -121,7 +120,7 @@ async function main(argv: readonly string[]): Promise<number> {
       if (sub !== "login" || agent === undefined) {
         throw new AosError(`Usage: aos secrets login <${AGENT_NAMES.join("|")}> [login args]`);
       }
-      return withLiveSession(paths.secrets, () => loginAgent(agentSpec(agent), args, paths, hostEnv));
+      return loginAgent(agentSpec(agent), args, paths, hostEnv);
     }
     case "github": {
       const [sub, ...flags] = rest;

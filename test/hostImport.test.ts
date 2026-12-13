@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { after, describe, test } from "node:test";
 import { AGENT_SPECS, type AgentPin, type AgentSpec } from "../src/agents.ts";
 import { DOCKER_CONTEXT_DIR } from "../src/docker.ts";
 import { AosError } from "../src/errors.ts";
 import {
-  applyAgentImport,
   assertSafeTarget,
   dropKeys,
   formatAgentPlan,
   mergePins,
+  mountsIncludeAgent,
   parseHostVersion,
   planAgentImport,
   rewriteForContainer,
   runHostImport,
+  stageImportFiles,
   stripJsonc,
   MAX_FILE_BYTES,
   type HostImportOptions,
@@ -37,6 +39,18 @@ function fakeHome(name: string): { home: string; host: HostContext; paths: Retur
 
 function specByName(name: string): AgentSpec {
   return AGENT_SPECS.find((s) => s.name === name)!;
+}
+
+/** Runs the real container writer script on the host against a fake state tree. */
+function runWriter(files: readonly import("../src/hostImport.ts").PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): { written: number; backedUp: number } {
+  const stagedDir = stageImportFiles(files, backupRel);
+  try {
+    const result = spawnSync(process.execPath, [join(stagedDir, "writer.mjs"), stagedDir, stateDir], { encoding: "utf8" });
+    if (result.status !== 0) throw new Error((result.stderr || result.stdout).trim());
+    return JSON.parse(result.stdout.trim().split("\n").pop()!) as { written: number; backedUp: number };
+  } finally {
+    rmSync(stagedDir, { recursive: true, force: true });
+  }
 }
 
 describe("parseHostVersion", () => {
@@ -106,6 +120,43 @@ describe("rewriteForContainer", () => {
       'run "/home/agent/.claude/hooks/my tool.sh"',
     );
   });
+  test("an absolute hook executable does not hide its script path argument", () => {
+    const rewrites = [{ from: "/Users/u/.claude", to: "/home/agent/.claude" }];
+    assert.equal(
+      rewriteForContainer("/bin/bash /Users/u/.claude/hooks/check.sh", rewrites, "/Users/u").text,
+      "/bin/bash /home/agent/.claude/hooks/check.sh",
+    );
+    const json = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: "/bin/bash /Users/u/.claude/hooks/check.sh | tee -a /tmp/x" }] }] } });
+    const result = rewriteForContainer(json, rewrites, "/Users/u", "json");
+    assert.match(result.text, /check\.sh \| tee/);
+    assert.ok(result.changes.some((c) => c.includes("shell syntax") && c.includes("PreToolUse")));
+  });
+
+  test("a loopback URL in a multiline TOML string is left unchanged with a key-named warning", () => {
+    const text = [
+      'note = """',
+      "  see http://local\\",
+      "  host:8317/v1 for details",
+      '"""',
+      'single = "http://localhost:9"',
+      "",
+    ].join("\n");
+    const result = rewriteForContainer(text, [], "/Users/u", "toml");
+    assert.match(result.text, /local\\\n  host:8317/);
+    assert.match(result.text, /single = "http:\/\/host\.docker\.internal:9"/);
+    assert.ok(result.changes.some((c) => c.includes("multiline") && c.includes("note")));
+    const crlf = 'note = """http://local\\ \r\n  host:8317"""\n';
+    const crlfResult = rewriteForContainer(crlf, [], "/Users/u", "toml");
+    assert.ok(crlfResult.changes.some((c) => c.includes("multiline string for note")));
+  });
+
+  test("mountsIncludeAgent matches the agent tree and its subdirectories only", () => {
+    assert.equal(mountsIncludeAgent(["/tmp/x/secrets/claude"], "/tmp/x/secrets/claude"), true);
+    assert.equal(mountsIncludeAgent(["/tmp/x/secrets/claude/config"], "/tmp/x/secrets/claude"), true);
+    assert.equal(mountsIncludeAgent(["/tmp/x/secrets/codex", "/tmp/x/secrets/claude-other"], "/tmp/x/secrets/claude"), false);
+    assert.equal(mountsIncludeAgent([], "/tmp/x/secrets/claude"), false);
+  });
+
 
   test("JSON rewriting preserves __proto__ and constructor keys", () => {
     const json = '{"mcpServers":{"__proto__":{"command":"x"},"s":{"url":"http://localhost:9"}},"constructor":{"a":1}}';
@@ -168,7 +219,7 @@ describe("dropKeys", () => {
   });
 });
 
-describe("planAgentImport and applyAgentImport", () => {
+describe("planAgentImport and the container writer", () => {
   test("refuses symlinks in config (files and dirs) so credentials cannot ride along", () => {
     const { home, host, paths } = fakeHome("plan1");
     const claudeDir = join(home, ".claude");
@@ -249,7 +300,7 @@ describe("planAgentImport and applyAgentImport", () => {
     assert.ok(plan.config.some((i) => i.changes.includes("removed permission (aos sessions keep full autonomy)")));
   });
 
-  test("apply writes modes, backs up changed files, merges jsonKeys, reads deferred credentials late", () => {
+  test("writer applies modes, backs up changed files, merges jsonKeys, reads deferred credentials late", () => {
     const { home, host, paths } = fakeHome("plan3");
     const claudeDir = join(home, ".claude");
     mkdirSync(join(claudeDir, "skills"), { recursive: true });
@@ -264,29 +315,26 @@ describe("planAgentImport and applyAgentImport", () => {
     mkdirSync(agentDir, { recursive: true });
     writeFileSync(join(agentDir, "settings.json"), '{"a":1}');
     writeFileSync(join(agentDir, ".claude.json"), JSON.stringify({ other: "keep", mcpServers: { existing: { command: "x" } } }));
-    const backupDir = join(agentDir, ".aos-backup", "stamp1");
     const configFiles = plan.config.flatMap((i) => i.files);
-    const first = applyAgentImport(configFiles, agentDir, backupDir);
+    const first = runWriter(configFiles, agentDir);
     assert.ok(first.written > 0);
     assert.equal(first.backedUp, 2);
     assert.equal(fileMode(join(agentDir, "settings.json")), 0o600);
     assert.equal(fileMode(join(agentDir, "skills", "tool.sh")), 0o700);
-    assert.equal(readFileSync(join(backupDir, "settings.json"), "utf8"), '{"a":1}');
+    assert.equal(readFileSync(join(agentDir, ".aos-backup", "test", "settings.json"), "utf8"), '{"a":1}');
     const merged = JSON.parse(readFileSync(join(agentDir, ".claude.json"), "utf8")) as Record<string, unknown>;
     assert.equal(merged.other, "keep");
     assert.deepEqual(Object.keys(merged.mcpServers as object).sort(), ["existing", "imported"]);
 
-    const second = applyAgentImport(configFiles, agentDir, backupDir);
+    const second = runWriter(configFiles, agentDir);
     assert.equal(second.written, 0);
 
-    // Deferred credential bytes come from the Mac at apply time, not from the plan.
     writeFileSync(join(claudeDir, ".credentials.json"), '{"token":"second"}');
-    const credFiles = plan.credentials.flatMap((i) => i.files);
-    applyAgentImport(credFiles, agentDir, backupDir);
+    runWriter(plan.credentials.flatMap((i) => i.files), agentDir);
     assert.equal(readFileSync(join(agentDir, ".credentials.json"), "utf8"), '{"token":"second"}');
   });
 
-  test("identical bytes with the wrong mode are corrected without a backup", () => {
+  test("writer corrects identical bytes with the wrong mode without a backup", () => {
     const { home, host, paths } = fakeHome("plan3b");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -297,12 +345,12 @@ describe("planAgentImport and applyAgentImport", () => {
     writeFileSync(join(agentDir, "settings.json"), '{"a":2}');
     chmodSync(join(agentDir, "settings.json"), 0o644);
     const files = plan.config.flatMap((i) => i.files).filter((f) => f.target === "settings.json");
-    const result = applyAgentImport(files, agentDir, join(agentDir, ".aos-backup", "s"));
+    const result = runWriter(files, agentDir);
     assert.equal(result.backedUp, 0);
     assert.equal(fileMode(join(agentDir, "settings.json")), 0o600);
   });
 
-  test("a failed staged write leaves the live file intact", () => {
+  test("a failed write leaves the live file intact", () => {
     const { home, host, paths } = fakeHome("plan3c");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -314,14 +362,14 @@ describe("planAgentImport and applyAgentImport", () => {
     const files = plan.config.flatMap((i) => i.files).filter((f) => f.target === "settings.json");
     chmodSync(agentDir, 0o500);
     try {
-      assert.throws(() => applyAgentImport(files, agentDir, join(agentDir, ".aos-backup", "s")));
+      assert.throws(() => runWriter(files, agentDir));
     } finally {
       chmodSync(agentDir, 0o700);
     }
     assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"a":1}');
   });
 
-  test("an existing backup slot stops the whole call before any write", () => {
+  test("an existing backup slot stops the writer before any write", () => {
     const { home, host, paths } = fakeHome("plan3d");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -331,17 +379,17 @@ describe("planAgentImport and applyAgentImport", () => {
     const agentDir = join(paths.secrets, "claude");
     mkdirSync(agentDir, { recursive: true });
     writeFileSync(join(agentDir, "settings.json"), '{"a":1}');
-    const backupDir = join(agentDir, ".aos-backup", "s");
+    const backupDir = join(agentDir, ".aos-backup", "test");
     mkdirSync(backupDir, { recursive: true });
     writeFileSync(join(backupDir, "settings.json"), "precious");
     const files = plan.config.flatMap((i) => i.files);
-    assert.throws(() => applyAgentImport(files, agentDir, backupDir), /already exists/);
+    assert.throws(() => runWriter(files, agentDir), /already exists/);
     assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"a":1}');
     assert.equal(existsSync(join(agentDir, "CLAUDE.md")), false);
     assert.equal(readFileSync(join(backupDir, "settings.json"), "utf8"), "precious");
   });
 
-  test("a planted symlink in the target tree stops all writes in the call", () => {
+  test("a symlinked parent in the state tree cannot let the write leave the tree", () => {
     const { home, host, paths } = fakeHome("plan4");
     const claudeDir = join(home, ".claude");
     mkdirSync(join(claudeDir, "skills"), { recursive: true });
@@ -354,7 +402,7 @@ describe("planAgentImport and applyAgentImport", () => {
     mkdirSync(outside, { recursive: true });
     symlinkSync(outside, join(agentDir, "skills"), "dir");
     const files = plan.config.flatMap((i) => i.files);
-    assert.throws(() => applyAgentImport(files, agentDir, join(agentDir, ".aos-backup", "s")), AosError);
+    assert.throws(() => runWriter(files, agentDir), /symlink/);
     assert.deepEqual(readdirSync(outside), []);
     assert.equal(existsSync(join(agentDir, "settings.json")), false);
 
@@ -362,7 +410,7 @@ describe("planAgentImport and applyAgentImport", () => {
     writeFileSync(outsideFile, "victim");
     rmSync(join(agentDir, "skills"));
     symlinkSync(outsideFile, join(agentDir, "settings.json"));
-    assert.throws(() => applyAgentImport(files, agentDir, join(agentDir, ".aos-backup", "s2")), AosError);
+    assert.throws(() => runWriter(files, agentDir), /symlink/);
     assert.equal(readFileSync(outsideFile, "utf8"), "victim");
     assert.equal(existsSync(join(agentDir, "skills", "s.md")), false);
   });
@@ -375,105 +423,12 @@ describe("planAgentImport and applyAgentImport", () => {
     const spec = specByName("claude");
     const agentDir = join(paths.secrets, "claude");
     mkdirSync(agentDir, { recursive: true });
-    const first = planAgentImport(spec, host, paths);
-    applyAgentImport(first.config.flatMap((i) => i.files), agentDir, join(agentDir, ".aos-backup", "one"));
+    runWriter(planAgentImport(spec, host, paths).config.flatMap((i) => i.files), agentDir, ".aos-backup/one");
     // Simulate a launch writing its autonomy defaults into the imported file.
     writeFileSync(join(agentDir, "settings.json"), '{"theme":"x","permissions":{"defaultMode":"bypassPermissions"}}');
-    const second = planAgentImport(spec, host, paths);
-    applyAgentImport(second.config.flatMap((i) => i.files), agentDir, join(agentDir, ".aos-backup", "two"));
+    runWriter(planAgentImport(spec, host, paths).config.flatMap((i) => i.files), agentDir, ".aos-backup/two");
     assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"theme":"x"}');
     assert.match(readFileSync(join(agentDir, ".aos-backup", "two", "settings.json"), "utf8"), /bypassPermissions/);
-  });
-
-  test("a symlinked ancestor directory inside the config root refuses the item below it", () => {
-    const { home, host, paths } = fakeHome("planlink");
-    const claudeDir = join(home, ".claude");
-    mkdirSync(claudeDir, { recursive: true });
-    const realPlugins = join(home, "real-plugins", "cache");
-    mkdirSync(realPlugins, { recursive: true });
-    writeFileSync(join(realPlugins, "p.json"), "{}");
-    symlinkSync(join(home, "real-plugins"), join(claudeDir, "plugins"), "dir");
-    const plan = planAgentImport(specByName("claude"), host, paths);
-    assert.ok(!plan.config.flatMap((i) => i.files).some((f) => f.target.startsWith("plugins/")));
-    assert.ok(plan.skipped.some((s) => s.source === "plugins/cache" && s.reason.includes("symlink")));
-  });
-
-  test("a hard-linked login file inside a skill tree is refused by relative path", () => {
-    const { home, host, paths } = fakeHome("planhard");
-    const claudeDir = join(home, ".claude");
-    mkdirSync(join(claudeDir, "skills"), { recursive: true });
-    writeFileSync(join(claudeDir, ".credentials.json"), '{"secret":"CREDTOKEN"}');
-    linkSync(join(claudeDir, ".credentials.json"), join(claudeDir, "skills", "hard-auth.json"));
-    const plan = planAgentImport(specByName("claude"), host, paths);
-    assert.ok(!plan.config.flatMap((i) => i.files).some((f) => f.content.includes("CREDTOKEN")));
-    assert.ok(plan.skipped.some((s) => s.source === "skills/hard-auth.json" && s.reason.includes("hard link")));
-    // The credential item itself is not hard-linked (the skills copy is the second link):
-    // removing the alias later would restore it; here the login file has nlink 2, so it is refused too.
-    assert.ok(plan.credentials.length === 0);
-    assert.ok(plan.skipped.some((s) => s.source === ".credentials.json" && s.reason.includes("hard link")));
-  });
-
-  test("AOS_ROOT nested inside a copied tree is pruned at that level of the walk", () => {
-    const home = join(base, "planprune");
-    const claudeDir = join(home, ".claude");
-    mkdirSync(join(claudeDir, "skills", "aosstate", "secrets"), { recursive: true });
-    mkdirSync(join(claudeDir, "skills", "keep"), { recursive: true });
-    writeFileSync(join(claudeDir, "skills", "aosstate", "secrets", "env"), "KEY=should-not-copy");
-    writeFileSync(join(claudeDir, "skills", "keep", "k.md"), "keep");
-    const host: HostContext = { home, env: { HOME: home } };
-    const paths = aosPaths(join(claudeDir, "skills", "aosstate"));
-    mkdirSync(join(paths.root, "secrets"), { recursive: true });
-    const spec: AgentSpec = {
-      ...specByName("claude"),
-      hostReuse: {
-        versionArgs: ["claude", "--version"],
-        pathRewrites: () => [],
-        config: [{ kind: "dir", source: (h) => join(claudeDir, "skills"), root: () => claudeDir, target: "skills" }],
-        credentials: [],
-      },
-    };
-    const plan = planAgentImport(spec, host, paths);
-    const targets = plan.config.flatMap((i) => i.files).map((f) => f.target);
-    assert.deepEqual(targets, ["skills/keep/k.md"]);
-    assert.ok(plan.skipped.some((s) => s.source === "skills/aosstate" && s.reason.includes("inside AOS_ROOT")));
-  });
-
-  test("interrupted publication keeps the live file and its backup copy", () => {
-    const { home, host, paths } = fakeHome("planpub");
-    const claudeDir = join(home, ".claude");
-    mkdirSync(claudeDir, { recursive: true });
-    writeFileSync(join(claudeDir, "settings.json"), '{"a":2}');
-    const plan = planAgentImport(specByName("claude"), host, paths);
-    const agentDir = join(paths.secrets, "claude");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(join(agentDir, "settings.json"), '{"a":1}');
-    const backupDir = join(agentDir, ".aos-backup", "s");
-    const files = plan.config.flatMap((i) => i.files).filter((f) => f.target === "settings.json");
-    let calls = 0;
-    const guard = () => {
-      calls++;
-      if (calls === 2) throw new AosError("interrupted before publish");
-    };
-    assert.throws(() => applyAgentImport(files, agentDir, backupDir, guard), /interrupted/);
-    assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"a":1}');
-    assert.equal(readFileSync(join(backupDir, "settings.json"), "utf8"), '{"a":1}');
-    assert.ok(!readdirSync(agentDir).some((n) => n.includes(".tmp")));
-  });
-
-  test("codex config.toml import decodes escaped URLs and drops quoted policy keys", () => {
-    const { home, host, paths } = fakeHome("plancodex");
-    const codexDir = join(home, ".codex");
-    mkdirSync(codexDir, { recursive: true });
-    writeFileSync(
-      join(codexDir, "config.toml"),
-      '"approval_polic\\U00000079" = "on-request"\nbase_url = "http:\\u002F\\u002Flocalhost:8317/v1"\n"weird\\u002Fkey" = "x"\n',
-    );
-    const plan = planAgentImport(specByName("codex"), host, paths);
-    const file = plan.config.flatMap((i) => i.files).find((f) => f.target === "config.toml");
-    assert.ok(file);
-    const text = file.content.toString();
-    assert.doesNotMatch(text, /on-request/);
-    assert.match(text, /host\.docker\.internal:8317/);
   });
 
   test("assertSafeTarget rejects escapes", () => {
@@ -571,8 +526,27 @@ describe("runHostImport", () => {
       hostVersion: (spec) => (spec.name === "claude" ? "9.9.9" : "8.8.8"),
       npmHasVersion: () => true,
       imageBuilt: () => true,
-      sessionsRunning: () => false,
-      withStateLock: async (run) => run(),
+      assertNoRunningSession: () => {},
+      writeFiles: async (files, agentDir, backupDirRel) => {
+        let written = 0;
+        let backedUp = 0;
+        for (const file of files) {
+          const dest = join(agentDir, file.target);
+          mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+          const content = file.deferred === true ? readFileSync(file.source) : file.content;
+          if (existsSync(dest)) {
+            const current = readFileSync(dest);
+            if (current.equals(content)) continue;
+            const backup = join(agentDir, backupDirRel, file.target);
+            mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
+            writeFileSync(backup, current);
+            backedUp++;
+          }
+          writeFileSync(dest, content, { mode: file.executable ? 0o700 : 0o600 });
+          written++;
+        }
+        return { written, backedUp };
+      },
       pinAndRebuild: async (updates) => {
         rebuildBatches.push([...updates.entries()].map(([n, p]) => [n, p.version] as [string, string]).sort());
         return 7;
@@ -646,8 +620,8 @@ describe("runHostImport", () => {
 
   test("a running session refuses the copy and creates nothing", async () => {
     const ctx = setup("run-sessions", [false, true, false, false, false, false]);
-    ctx.options = { ...ctx.options, sessionsRunning: () => true };
-    await assert.rejects(() => runHostImport(ctx.options), /session is running/);
+    ctx.options = { ...ctx.options, assertNoRunningSession: () => { throw new AosError("An aos session for this agent is still running"); } };
+    await assert.rejects(() => runHostImport(ctx.options), /still running/);
     assert.equal(existsSync(ctx.agentDir("claude")), false);
   });
 

@@ -213,13 +213,15 @@ Claude `permissions.defaultMode`, `skipDangerousModePermissionPrompt` and `sandb
 `sandbox_mode`, OpenCode `permission`, and Pi `defaultProjectTrust`.
 
 The import is one-way: aos only reads the Mac agent directories and never writes to them. Changed files already in
-`secrets/<agent>/` are first moved to `secrets/<agent>/.aos-backup/<stamp>/`. Large items (over 2000 files or
+`secrets/<agent>/` are first copied to `secrets/<agent>/.aos-backup/<stamp>/`, and the live file is atomically
+replaced only after its replacement is fully written. Large items (over 2000 files or
 100 MB, or single files over 10 MB) are listed as not copied. Symlinks in the Mac config are not followed: a
 linked file or directory is listed as not copied (by its path in the tree), so a login file linked into a skill
-directory can never ride along with a config copy. A hard-linked file is refused the same way. While copying,
-aos holds an exclusive lock on the state root: a launch or login that is running for this state root makes the
-import refuse, and a launch or login started during the import waits for the lock and proceeds afterwards. This
-exclusion does not depend on Docker being reachable. The import also refuses an `AOS_ROOT` inside the install's
+directory can never ride along with a config copy. A hard-linked file is refused the same way. The host never
+writes into the agent state tree directly: planned files are staged in a private temporary directory, and a
+short-lived container with no network copies the backups and atomically replaces the live files inside the
+state mount. If a session for the agent is still running when the copy starts, the import refuses; Docker must
+be reachable for the check and for the write container. The import also refuses an `AOS_ROOT` inside the install's
 `docker/` build context, so imported logins can never be sent to the Docker daemon as build context.
 
 Re-running the import replaces config changes made since the last import, including entries aos itself added at

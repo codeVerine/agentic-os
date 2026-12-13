@@ -7,26 +7,26 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
+  writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import type { AgentPin, AgentSpec } from "./agents.ts";
-import { DOCKER_CONTEXT_DIR, imageConfig, hostIds, acquireImageBuildLock, releaseImageBuildLock } from "./docker.ts";
+import { DOCKER_CONTEXT_DIR, IMAGE, LAUNCH_LABEL, dockerSelectionArgs, dockerSync, imageConfig, hostIds, acquireImageBuildLock, releaseImageBuildLock } from "./docker.ts";
+import { PROXY_ENV_NAMES } from "./container.ts";
 import { AosError } from "./errors.ts";
-import { readTextFileInside, writePrivateFileAtomic } from "./fsutil.ts";
 import type { HostContext, HostItem, HostPathRewrite } from "./hostReuseSpec.ts";
 import { hostToolEnv } from "./hostenv.ts";
 import { buildAgentImage } from "./image.ts";
 import { confirmPrompt, npmLookupEnv, readAgentPins, writeAgentPins } from "./imageUpdate.ts";
 import { assertInitialised, canonicalPath, type AosPaths } from "./paths.ts";
-import { hasLiveSessionMarker, withStateLock as withSecretsStateLock } from "./sessionLock.ts";
 
 export const CONTAINER_HOST = "host.docker.internal";
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -46,6 +46,9 @@ export interface PlannedFile {
   readonly mergeKeys?: readonly string[];
   /** Credential files are read from the Mac only when they are actually copied. */
   readonly deferred?: boolean;
+  /** Vetted root for deferred reads (lexical and real), rechecked at copy time. */
+  readonly rootLex?: string;
+  readonly rootReal?: string;
   readonly size?: number;
 }
 
@@ -84,10 +87,10 @@ export interface HostImportOptions {
   readonly hostVersion: (spec: AgentSpec) => string | undefined;
   readonly npmHasVersion: (pkg: string, version: string) => boolean | undefined;
   readonly imageBuilt: () => boolean;
-  /** True while a live session (launch or login) marker exists for this state root. */
-  readonly sessionsRunning: () => boolean;
-  /** Runs `run` under the exclusive state lock shared with live sessions. */
-  readonly withStateLock: <T>(run: () => Promise<T> | T) => Promise<T>;
+  /** Refuses (throws) when a running aos session mounts this agent's state tree. */
+  readonly assertNoRunningSession: (agentDir: string) => void;
+  /** Stages the files host-side and writes them into agent state (in a throwaway container). */
+  readonly writeFiles: (files: readonly PlannedFile[], agentDir: string, backupDirRel: string) => Promise<{ written: number; backedUp: number }>;
   readonly pinAndRebuild: (updates: ReadonlyMap<string, AgentPin>) => Promise<number>;
   readonly pinOnly: (updates: ReadonlyMap<string, AgentPin>) => void;
   readonly currentPins: () => ReadonlyMap<string, AgentPin>;
@@ -208,18 +211,123 @@ function normalizePrefix(from: string): string {
   return from.length > 1 ? from.replace(/\/+$/, "") : from;
 }
 
+interface CommandToken {
+  readonly start: number;
+  readonly text: string;
+}
+
+const COMMAND_INTERPRETERS = new Set(["bash", "sh", "zsh", "node", "deno", "bun", "python", "python3", "perl", "ruby"]);
+
+/** Splits a command string on whitespace, respecting single and double quotes. */
+function tokenizeCommand(value: string): { tokens: CommandToken[]; shellSyntax: boolean } {
+  const tokens: CommandToken[] = [];
+  let shellSyntax = false;
+  let i = 0;
+  while (i < value.length) {
+    while (i < value.length && /[ \t]/.test(value[i]!)) i++;
+    if (i >= value.length) break;
+    const start = i;
+    const first = value[i]!;
+    if (first === '"' || first === "'") {
+      i++;
+      while (i < value.length && value[i] !== first) i += first === '"' && value[i] === "\\" ? 2 : 1;
+      i++;
+    } else {
+      while (i < value.length && !/[ \t]/.test(value[i]!)) {
+        if ("|&;<>$`\\\n".includes(value[i]!)) shellSyntax = true;
+        i++;
+      }
+    }
+    tokens.push({ start, text: value.slice(start, i) });
+  }
+  return { tokens, shellSyntax };
+}
+
+function stripTokenQuotes(text: string): string {
+  return text.length >= 2 && (text.startsWith('"') || text.startsWith("'")) && text.endsWith(text[0]!) ? text.slice(1, -1) : text;
+}
+
+/** Index of the executable token in a simple command, or -1 when the value is a plain path. */
+function commandExecutableIndex(tokens: readonly CommandToken[]): number {
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!.text)) i++;
+  if (i >= tokens.length) return -1;
+  const first = stripTokenQuotes(tokens[i]!.text);
+  const base = first.slice(first.lastIndexOf("/") + 1);
+  if (base === "env") {
+    let j = i + 1;
+    while (j < tokens.length && tokens[j]!.text.startsWith("-")) j++;
+    return j < tokens.length ? j : i;
+  }
+  if (COMMAND_INTERPRETERS.has(base) || !first.includes("/")) return i;
+  return -1;
+}
+
 /**
  * Rewrites agent-directory prefixes by path components. A value that is itself a path
- * (starts with "/") is rewritten only at its start, so a spaced directory name earlier
- * in the value cannot make a later substring look like the start of a new path. Other
- * values (commands, assignments) are scanned token by token, respecting quotes.
+ * is rewritten only at its start. A command string is tokenized (whitespace, single
+ * and double quotes) and its path tokens are rewritten; a command using other shell
+ * syntax is left unchanged with a warning naming its key.
  */
-function rewritePaths(value: string, rewrites: readonly HostPathRewrite[], addChange: (line: string) => void): string {
+function rewritePaths(
+  value: string,
+  rewrites: readonly HostPathRewrite[],
+  addChange: (line: string) => void,
+  keyPath: readonly string[] = [],
+): string {
   const sorted = [...rewrites]
     .map((r) => ({ from: normalizePrefix(r.from), to: r.to }))
     .sort((a, b) => b.from.length - a.from.length);
-  let out = value;
-  if (out.startsWith("/")) {
+  if (sorted.length === 0) return value;
+  const containsFrom = sorted.some((r) => value.includes(r.from));
+  const warnShellSyntax = () => {
+    if (containsFrom) {
+      addChange(
+        `left a command with shell syntax unchanged${keyPath.length > 0 ? ` for ${keyPath.join(".")}` : ""}; rewrite its paths by hand`,
+      );
+    }
+  };
+  const rewriteToken = (out: string, token: CommandToken, rewrite: { from: string; to: string }): string => {
+    const text = token.text;
+    let start = 0;
+    const eq = text.indexOf("=");
+    const firstSlash = text.indexOf("/");
+    const firstQuote = text.search(/["']/);
+    if (eq > 0 && (firstSlash === -1 || eq < firstSlash) && (firstQuote === -1 || eq < firstQuote)) start = eq + 1;
+    while (start < text.length && "\"'([{<".includes(text[start]!)) start++;
+    let end = text.length;
+    while (end > start && ",;:)]}\"'".includes(text[end - 1]!)) end--;
+    const core = text.slice(start, end);
+    if (core.startsWith(rewrite.from) && (core.length === rewrite.from.length || core[rewrite.from.length] === "/")) {
+      return out.slice(0, token.start + start) + rewrite.to + out.slice(token.start + start + rewrite.from.length);
+    }
+    return out;
+  };
+
+  const { tokens, shellSyntax } = tokenizeCommand(value);
+  if (value.startsWith("/")) {
+    const execIndex = tokens.length > 1 ? commandExecutableIndex(tokens) : -1;
+    if (execIndex >= 0) {
+      if (shellSyntax) {
+        warnShellSyntax();
+        return value;
+      }
+      let out = value;
+      // Rewrite from the last token backwards so earlier spans stay valid; each
+      // token takes the first (longest) matching rewrite only.
+      for (let i = tokens.length - 1; i >= execIndex; i--) {
+        for (const rewrite of sorted) {
+          const before = out;
+          out = rewriteToken(out, tokens[i]!, rewrite);
+          if (out !== before) {
+            addChange(`${rewrite.from} -> ${rewrite.to}`);
+            break;
+          }
+        }
+      }
+      return out;
+    }
+    let out = value;
     for (const rewrite of sorted) {
       if (out.startsWith(rewrite.from) && (out.length === rewrite.from.length || out[rewrite.from.length] === "/")) {
         out = rewrite.to + out.slice(rewrite.from.length);
@@ -228,30 +336,24 @@ function rewritePaths(value: string, rewrites: readonly HostPathRewrite[], addCh
     }
     return out;
   }
-  for (const rewrite of sorted) {
-    const edits: { start: number; end: number; replacement: string }[] = [];
-    for (const match of out.matchAll(/"([^"\\]|\\.)*"|'[^']*'|\S+/g)) {
-      const token = match[0];
-      let start = 0;
-      const eq = token.indexOf("=");
-      const firstSlash = token.indexOf("/");
-      const firstQuote = token.search(/["']/);
-      if (eq > 0 && (firstSlash === -1 || eq < firstSlash) && (firstQuote === -1 || eq < firstQuote)) start = eq + 1;
-      while (start < token.length && "\"'([{<".includes(token[start]!)) start++;
-      let end = token.length;
-      while (end > start && ",;:)]}\"'".includes(token[end - 1]!)) end--;
-      const core = token.slice(start, end);
-      if (core.startsWith(rewrite.from) && (core.length === rewrite.from.length || core[rewrite.from.length] === "/")) {
-        edits.push({ start: match.index + start, end: match.index + start + rewrite.from.length, replacement: rewrite.to });
-      }
-    }
-    if (edits.length > 0) {
-      addChange(`${rewrite.from} -> ${rewrite.to}`);
-      for (const edit of edits.sort((a, b) => b.start - a.start)) {
-        out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end);
+
+  if (shellSyntax) {
+    warnShellSyntax();
+    return value;
+  }
+  let out = value;
+  const changedFroms = new Set<string>();
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    for (const rewrite of sorted) {
+      const before = out;
+      out = rewriteToken(out, tokens[i]!, rewrite);
+      if (out !== before) {
+        changedFroms.add(rewrite.from);
+        break;
       }
     }
   }
+  for (const rewrite of sorted) if (changedFroms.has(rewrite.from)) addChange(`${rewrite.from} -> ${rewrite.to}`);
   return out;
 }
 
@@ -262,15 +364,19 @@ function collectHostPaths(text: string, hostHome: string, into: Set<string>): vo
   }
 }
 
-function walkJsonStrings(value: unknown, visit: (text: string) => string): { value: unknown; changed: boolean } {
+function walkJsonStrings(
+  value: unknown,
+  visit: (text: string, keyPath: readonly string[]) => string,
+  keyPath: readonly string[] = [],
+): { value: unknown; changed: boolean } {
   if (typeof value === "string") {
-    const next = visit(value);
+    const next = visit(value, keyPath);
     return { value: next, changed: next !== value };
   }
   if (Array.isArray(value)) {
     let changed = false;
-    const next = value.map((entry) => {
-      const result = walkJsonStrings(entry, visit);
+    const next = value.map((entry, index) => {
+      const result = walkJsonStrings(entry, visit, [...keyPath, String(index)]);
       changed ||= result.changed;
       return result.value;
     });
@@ -280,7 +386,7 @@ function walkJsonStrings(value: unknown, visit: (text: string) => string): { val
     let changed = false;
     const next: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [key, entry] of Object.entries(value)) {
-      const result = walkJsonStrings(entry, visit);
+      const result = walkJsonStrings(entry, visit, [...keyPath, key]);
       changed ||= result.changed;
       next[key] = result.value;
     }
@@ -311,8 +417,8 @@ export function rewriteForContainer(
     } catch {
       throw new AosError("not valid JSON");
     }
-    const walked = walkJsonStrings(parsed, (value) => {
-      const out = rewritePaths(rewriteUrls(value, addChange), rewrites, addChange);
+    const walked = walkJsonStrings(parsed, (value, keyPath) => {
+      const out = rewritePaths(rewriteUrls(value, addChange), rewrites, addChange, keyPath);
       collectHostPaths(out, hostHome, hostPaths);
       return out;
     });
@@ -407,8 +513,27 @@ function decodeTomlBasic(content: string): string {
       case '"': out += '"'; break;
       case "\\": out += "\\"; break;
       case "\n":
-        while (content[i + 1] === " " || content[i + 1] === "\t" || content[i + 1] === "\n" || content[i + 1] === "\r") i++;
+      case "\r": {
+        // Line-ending backslash (LF or CRLF, optionally followed by spaces/tabs
+        // before the newline): skip the newline and following whitespace.
+        let j = i + 1;
+        if (esc === "\r" && content[j] === "\n") j++;
+        while (content[j] === " " || content[j] === "\t" || content[j] === "\n" || content[j] === "\r") j++;
+        i = j - 1;
         break;
+      }
+      case " ":
+      case "\t": {
+        // Backslash, spaces/tabs, then a newline is also a line continuation.
+        let j = i + 1;
+        while (content[j] === " " || content[j] === "\t") j++;
+        if (content[j] !== "\n" && content[j] !== "\r") throw new AosError("invalid TOML escape");
+        if (content[j] === "\r" && content[j + 1] === "\n") j++;
+        j++;
+        while (content[j] === " " || content[j] === "\t" || content[j] === "\n" || content[j] === "\r") j++;
+        i = j - 1;
+        break;
+      }
       case "u":
       case "U": {
         const digits = esc === "u" ? 4 : 8;
@@ -436,7 +561,20 @@ function encodeTomlBasic(value: string, multiline: boolean): string {
   return `"""${encoded}"""`;
 }
 
-/** Rewrites URLs and paths inside decoded TOML string values (and string keys). */
+/** The top-level key whose value starts at `tokenStart`, for warnings. */
+function tomlKeyBefore(text: string, tokenStart: number): string | undefined {
+  const lineStart = text.lastIndexOf("\n", tokenStart - 1) + 1;
+  const line = text.slice(lineStart, tokenStart);
+  const eq = line.lastIndexOf("=");
+  if (eq < 0) return undefined;
+  return parseTomlKey(line.slice(0, eq + 1))?.[0];
+}
+
+/**
+ * Rewrites URLs and paths in single-line TOML strings (decoded). Multi-line strings
+ * are left unchanged: a loopback URL inside one is called out by key name instead
+ * of being edited, so no TOML string form is half-handled.
+ */
 function rewriteTomlStrings(
   text: string,
   rewrites: readonly HostPathRewrite[],
@@ -444,7 +582,8 @@ function rewriteTomlStrings(
 ): string {
   let out = "";
   let i = 0;
-  const rewriteValue = (decoded: string) => rewritePaths(rewriteUrls(decoded, addChange), rewrites, addChange);
+  const rewriteValue = (decoded: string, keyName: string | undefined) =>
+    rewritePaths(rewriteUrls(decoded, addChange), rewrites, addChange, keyName !== undefined ? [keyName] : []);
   while (i < text.length) {
     const triple = text.slice(i, i + 3);
     if (triple === '"""' || triple === "'''") {
@@ -456,14 +595,22 @@ function rewriteTomlStrings(
         j++;
       }
       if (j >= text.length) { out += text.slice(i); break; }
-      const raw = text.slice(i + 3, j);
       try {
+        const raw = text.slice(i + 3, j);
         const decoded = basic ? decodeTomlBasic(raw) : raw;
-        const rewritten = rewriteValue(decoded);
-        out += rewritten === decoded ? text.slice(i, j + 3) : basic ? encodeTomlBasic(rewritten, true) : `${triple}${rewritten}${triple}`;
+        const probe: string[] = [];
+        if (rewriteUrls(decoded, (line) => probe.push(line)) !== decoded) {
+          const keyName = tomlKeyBefore(text, i);
+          addChange(
+            keyName !== undefined
+              ? `left a loopback URL unchanged in the multiline string for ${keyName}; rewrite it by hand`
+              : "left a loopback URL unchanged in a multiline string; rewrite it by hand",
+          );
+        }
       } catch {
-        out += text.slice(i, j + 3);
+        // An undecodable multiline string is copied unchanged.
       }
+      out += text.slice(i, j + 3);
       i = j + 3;
     } else if (text[i] === '"') {
       let j = i + 1;
@@ -472,7 +619,7 @@ function rewriteTomlStrings(
       const raw = text.slice(i + 1, j);
       try {
         const decoded = decodeTomlBasic(raw);
-        const rewritten = rewriteValue(decoded);
+        const rewritten = rewriteValue(decoded, tomlKeyBefore(text, i));
         out += rewritten === decoded ? text.slice(i, j + 1) : encodeTomlBasic(rewritten, false);
       } catch {
         out += text.slice(i, j + 1);
@@ -482,7 +629,7 @@ function rewriteTomlStrings(
       const j = text.indexOf("'", i + 1);
       if (j < 0) { out += text.slice(i); break; }
       const raw = text.slice(i + 1, j);
-      const rewritten = rewriteValue(raw);
+      const rewritten = rewriteValue(raw, tomlKeyBefore(text, i));
       out += rewritten === raw || rewritten.includes("'") ? text.slice(i, j + 1) : `'${rewritten}'`;
       i = j + 1;
     } else if (text[i] === "#") {
@@ -497,6 +644,7 @@ function rewriteTomlStrings(
   }
   return out;
 }
+
 
 interface TomlScanState {
   multiline: string | null;
@@ -686,8 +834,8 @@ const SYMLINK_REASON = "is a symlink, so aos does not follow it; copy it by hand
 const HARDLINK_REASON = "has more than one hard link, so aos will not copy it";
 
 /** Reads a regular file with a no-follow open and checks the opened file is the vetted one (same dev/ino). */
-function readVettedFile(path: string): Buffer {
-  const link = lstatSync(path);
+function readVettedFile(path: string, expected?: { readonly dev: number; readonly ino: number }): Buffer {
+  const link = expected ?? lstatSync(path);
   const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
     const opened = fstatSync(fd);
@@ -833,7 +981,7 @@ function planItem(
           assertSafeTarget(target);
           let content: Buffer;
           try {
-            content = readVettedFile(entryPath);
+            content = readVettedFile(entryPath, entryLink);
           } catch {
             skipped.push({ source: `${item.target}/${rel}`, reason: "changed while aos was reading it, so aos will not copy it" });
             continue;
@@ -877,14 +1025,14 @@ function planItem(
     return {
       item,
       source,
-      files: [{ source, realSource, target: item.target, content: Buffer.alloc(0), executable, deferred: true, size: followed.size }],
+      files: [{ source, realSource, target: item.target, content: Buffer.alloc(0), executable, deferred: true, size: followed.size, rootLex, rootReal }],
       changes: [],
       hostPaths: [],
     };
   }
   let bytes: Buffer;
   try {
-    bytes = readVettedFile(source);
+    bytes = readVettedFile(source, followed);
   } catch {
     skipped.push({ source: item.target, reason: "changed while aos was reading it, so aos will not copy it" });
     return undefined;
@@ -1090,7 +1238,16 @@ export function ensureDirInside(root: string, dir: string): void {
       stat = lstatSync(current);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      mkdirSync(current, { mode: 0o700 });
+      try {
+        mkdirSync(current, { mode: 0o700 });
+      } catch (mkdirError) {
+        // A parallel `aos init` may have created it first: accept only a real directory.
+        if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+        const raced = lstatSync(current);
+        if (raced.isSymbolicLink() || !raced.isDirectory()) {
+          throw new AosError(`${current} is a symlink or not a directory, so aos will not write through it. Remove it and run again.`);
+        }
+      }
       continue;
     }
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -1099,173 +1256,263 @@ export function ensureDirInside(root: string, dir: string): void {
   }
 }
 
-function checkComponentsInside(root: string, dir: string): void {
+/**
+ * The in-container writer. It runs as a short-lived script (the image's node) in a
+ * throwaway container that mounts the staged directory read-only and the agent state
+ * directory read-write. Every write to agent state happens in there, never from the
+ * host, so a symlink planted in the state tree can only redirect the container
+ * inside its own mounts. The manifest lists target, staged file, mode and merge keys;
+ * the writer validates the whole batch before writing anything.
+ */
+export const CONTAINER_WRITER_SCRIPT = `
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join, relative } from "node:path";
+const stagedDir = process.argv[2];
+const stateDir = process.argv[3];
+function fail(message) { process.stderr.write("aos-host-import-writer: " + message + "\\n"); process.exit(1); }
+function isPlainObject(v) { return typeof v === "object" && v !== null && !Array.isArray(v); }
+function safeTarget(t) {
+  return typeof t === "string" && t !== "" && !t.startsWith("/") && !t.includes("\\\\") && !t.includes("\\0") && !t.includes("\\n") && !t.includes("\\r") && !t.split("/").includes("..");
+}
+function readNoFollow(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(path + " is not a regular file");
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+function fixMode(path, mode) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try { fchmodSync(fd, mode); } finally { closeSync(fd); }
+}
+function checkComponentsInside(root, dir) {
   const rel = relative(root, dir);
   if (rel === "" || rel.startsWith("..")) return;
-  let current = root;
-  for (const segment of rel.split(sep)) {
+  let cur = root;
+  for (const seg of rel.split("/")) {
+    cur = join(cur, seg);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (st === undefined) return;
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(cur + " is a symlink or not a directory");
+  }
+}
+function ensureInside(root, dir) {
+  const rel = relative(root, dir);
+  if (rel === "") return;
+  if (rel.startsWith("..")) throw new Error(dir + " is outside the state directory");
+  let cur = root;
+  for (const seg of rel.split("/")) {
+    cur = join(cur, seg);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (st === undefined) { mkdirSync(cur, { mode: 0o700 }); continue; }
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(cur + " is a symlink or not a directory");
+  }
+}
+function mergeBytes(dest, content, mergeKeys) {
+  let existing = {};
+  const st = lstatSync(dest, { throwIfNoEntry: false });
+  if (st !== undefined) {
+    let parsed;
+    try { parsed = JSON.parse(readNoFollow(dest).toString("utf8")); } catch { fail(dest + " is not a JSON object. Fix or remove it, then run again."); }
+    if (!isPlainObject(parsed)) fail(dest + " is not a JSON object. Fix or remove it, then run again.");
+    existing = parsed;
+  }
+  const imported = JSON.parse(content.toString("utf8"));
+  const merged = { ...existing };
+  for (const key of mergeKeys) {
+    if (!(key in imported)) continue;
+    merged[key] = isPlainObject(existing[key]) && isPlainObject(imported[key]) ? { ...existing[key], ...imported[key] } : imported[key];
+  }
+  return Buffer.from(JSON.stringify(merged, null, 2) + "\\n", "utf8");
+}
+let manifest;
+try { manifest = JSON.parse(readFileSync(join(stagedDir, "manifest.json"), "utf8")); } catch (e) { fail("could not read the writer manifest: " + e.message); }
+if (!safeTarget(manifest.backupDir) || !Array.isArray(manifest.entries)) fail("the writer manifest is malformed");
+const prepared = [];
+for (const entry of manifest.entries) {
+  if (!safeTarget(entry.target) || typeof entry.file !== "string" || entry.file.split("/").includes("..")) fail("unsafe entry in the writer manifest");
+  const dest = join(stateDir, entry.target);
+  const backupDest = join(stateDir, manifest.backupDir, entry.target);
+  try {
+    checkComponentsInside(stateDir, dirname(dest));
+    checkComponentsInside(stateDir, dirname(backupDest));
+    const existing = lstatSync(dest, { throwIfNoEntry: false });
+    if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile())) throw new Error(dest + " is a symlink or not a regular file");
+    const stagedBytes = readNoFollow(join(stagedDir, entry.file));
+    const finalBytes = entry.mergeKeys ? mergeBytes(dest, stagedBytes, entry.mergeKeys) : stagedBytes;
+    if (existing !== undefined && !readNoFollow(dest).equals(finalBytes) && lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) {
+      throw new Error(backupDest + " already exists, so aos will not overwrite it");
+    }
+    prepared.push({ entry, dest, backupDest, finalBytes, existingMode: existing ? existing.mode & 0o777 : undefined });
+  } catch (e) { fail(e.message); }
+}
+let written = 0;
+let backedUp = 0;
+for (const item of prepared) {
+  const { entry, dest, backupDest, finalBytes } = item;
+  try {
+    ensureInside(stateDir, dirname(dest));
+    const existing = lstatSync(dest, { throwIfNoEntry: false });
+    if (existing !== undefined) {
+      if (existing.isSymbolicLink() || !existing.isFile()) throw new Error(dest + " is a symlink or not a regular file");
+      if (readNoFollow(dest).equals(finalBytes)) {
+        if ((existing.mode & 0o777) !== entry.mode) { fixMode(dest, entry.mode); written++; }
+        continue;
+      }
+    }
+    const tmpDest = dest + ".aos-" + randomBytes(8).toString("hex") + ".tmp";
+    writeFileSync(tmpDest, finalBytes, { mode: entry.mode, flag: "wx" });
+    let didBackup = false;
+    try {
+      if (existing !== undefined) {
+        ensureInside(stateDir, dirname(backupDest));
+        if (lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) throw new Error(backupDest + " already exists, so aos will not overwrite it");
+        writeFileSync(backupDest, readNoFollow(dest), { mode: item.existingMode, flag: "wx" });
+        didBackup = true;
+      }
+      renameSync(tmpDest, dest);
+    } catch (e) {
+      rmSync(tmpDest, { force: true });
+      throw e;
+    }
+    if (didBackup) backedUp++;
+    written++;
+  } catch (e) { fail(e.message); }
+}
+console.log(JSON.stringify({ written, backedUp }));
+`.trim();
+
+/** Re-reads a deferred credential file after consent, re-vetting containment below its root. */
+function readDeferredSource(file: PlannedFile): Buffer {
+  if (file.rootLex === undefined || file.rootReal === undefined) {
+    throw new AosError(`${file.source} has no vetted root, so aos will not copy it.`);
+  }
+  const relLex = relative(file.rootLex, file.source);
+  let current = file.rootLex;
+  for (const segment of relLex === "" ? [] : relLex.split(sep)) {
     current = join(current, segment);
     const stat = lstatSync(current, { throwIfNoEntry: false });
-    if (stat === undefined) return;
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new AosError(`${current} is a symlink or not a directory, so aos will not write through it. Remove it and run again.`);
-    }
+    if (stat === undefined) throw new AosError(`${file.source} is missing, so aos will not copy it.`);
+    if (stat.isSymbolicLink()) throw new AosError(`${file.source} is now behind a symlink, so aos will not copy it.`);
   }
-}
-
-/** Creates the agent state directories after consent, setting modes through no-follow directory handles. */
-function ensureAgentDirsAfterConsent(paths: AosPaths, spec: AgentSpec): string {
-  const agentDir = join(paths.secrets, spec.name);
-  ensureDirInside(paths.secrets, agentDir);
-  const dirs = [agentDir];
-  for (const mount of spec.stateMounts) {
-    if (mount.subdir === "") continue;
-    const dir = join(agentDir, mount.subdir);
-    ensureDirInside(paths.secrets, dir);
-    dirs.push(dir);
+  if (realpathSync(file.source) !== join(file.rootReal, relLex)) {
+    throw new AosError(`${file.source} no longer resolves inside its vetted config directory, so aos will not copy it.`);
   }
-  for (const dir of dirs) {
-    const fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
-    try {
-      fchmodSync(fd, 0o700);
-    } finally {
-      closeSync(fd);
-    }
-  }
-  return agentDir;
-}
-
-function readFileNoFollow(path: string): Buffer {
-  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  const fd = openSync(file.source, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
-    if (!fstatSync(fd).isFile()) throw new AosError(`${path} is not a regular file, so aos will not read it.`);
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) throw new AosError(`${file.source} is not a regular file, so aos will not copy it.`);
+    if (opened.nlink > 1) throw new AosError(`${file.source} has more than one hard link, so aos will not copy it.`);
+    if (opened.size > MAX_FILE_BYTES) throw new AosError(`${file.source} is larger than 10 MB, so aos will not copy it.`);
     return readFileSync(fd);
   } finally {
     closeSync(fd);
   }
 }
 
-function fixModeNoFollow(path: string, mode: number): void {
-  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+/**
+ * Stages planned files into a fresh host-private temp directory (mode 0700),
+ * with a manifest and the writer script. The directory is mounted read-only
+ * into the write container and removed afterwards; no container mounts it
+ * read-write or otherwise.
+ */
+export function stageImportFiles(files: readonly PlannedFile[], backupDirRel: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "aos-host-import-"));
   try {
-    if (!fstatSync(fd).isFile()) throw new AosError(`${path} is not a regular file, so aos will not change its mode.`);
-    fchmodSync(fd, mode);
-  } finally {
-    closeSync(fd);
+    mkdirSync(join(dir, "files"), { mode: 0o700 });
+    const entries = files.map((file, index) => {
+      const content = file.deferred === true ? readDeferredSource(file) : file.content;
+      const stagedName = `files/${index}`;
+      writeFileSync(join(dir, stagedName), content, { mode: file.executable ? 0o700 : 0o600, flag: "wx" });
+      return {
+        target: file.target,
+        file: stagedName,
+        mode: file.executable ? 0o700 : 0o600,
+        ...(file.mergeKeys !== undefined ? { mergeKeys: file.mergeKeys } : {}),
+      };
+    });
+    writeFileSync(join(dir, "manifest.json"), `${JSON.stringify({ backupDir: backupDirRel, entries })}\n`, { mode: 0o600, flag: "wx" });
+    writeFileSync(join(dir, "writer.mjs"), `${CONTAINER_WRITER_SCRIPT}\n`, { mode: 0o600, flag: "wx" });
+    return dir;
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
   }
 }
 
-function readSourceBytes(file: PlannedFile): Buffer {
-  const link = lstatSync(file.source, { throwIfNoEntry: false });
-  if (link === undefined || link.isSymbolicLink() || !link.isFile()) {
-    throw new AosError(`${file.source} is missing, a symlink, or not a regular file, so aos will not copy it.`);
-  }
-  if (link.nlink > 1) throw new AosError(`${file.source} has more than one hard link, so aos will not copy it.`);
-  if (link.size > MAX_FILE_BYTES) throw new AosError(`${file.source} is larger than 10 MB, so aos will not copy it.`);
-  return readVettedFile(file.source);
+/** Pure mount check behind the running-session refusal. */
+export function mountsIncludeAgent(mountSources: readonly string[], agentDir: string): boolean {
+  const realAgent = canonicalPath(agentDir);
+  return mountSources.some((source) => {
+    const real = canonicalPath(source);
+    return real === realAgent || real.startsWith(realAgent + sep);
+  });
 }
 
-function mergeJson(existingText: string | undefined, content: Buffer, mergeKeys: readonly string[], dest: string): Buffer {
-  let existing: Record<string, unknown> = {};
-  if (existingText !== undefined) {
-    let parsed: unknown;
+/**
+ * Refuses when a running aos container (launch or login, both labelled aos.launch)
+ * mounts this agent's state tree. Any Docker failure also refuses: the write
+ * container needs Docker anyway, so indeterminate state means no write.
+ */
+export function assertNoRunningSessionFor(agentDir: string): void {
+  const listed = dockerSync(["ps", "-aq", "--filter", `label=${LAUNCH_LABEL}`]);
+  if (!listed.ok) {
+    throw new AosError(
+      `aos could not check for running sessions (${listed.stderr || "docker failed"}), so it will not write into ${agentDir}. Fix Docker and run again.`,
+    );
+  }
+  for (const id of listed.stdout.split("\n").filter(Boolean)) {
+    const inspected = dockerSync(["inspect", id]);
+    if (!inspected.ok) {
+      throw new AosError(`aos could not inspect a running container (${inspected.stderr || "docker failed"}), so it will not write into ${agentDir}.`);
+    }
+    let sources: string[] = [];
     try {
-      parsed = JSON.parse(existingText);
+      const parsed = JSON.parse(inspected.stdout) as { Mounts?: { Source?: unknown }[] }[];
+      sources = (parsed[0]?.Mounts ?? []).flatMap((m) => (typeof m.Source === "string" ? [m.Source] : []));
     } catch {
-      throw new AosError(`${dest} is not a JSON object. Fix or remove it, then run again.`);
+      throw new AosError(`aos could not read a running container's mounts, so it will not write into ${agentDir}.`);
     }
-    if (!isPlainObject(parsed)) throw new AosError(`${dest} is not a JSON object. Fix or remove it, then run again.`);
-    existing = parsed;
+    if (mountsIncludeAgent(sources, agentDir)) {
+      throw new AosError(
+        `An aos session for this agent is still running, so aos will not write into ${agentDir} while it could change files. Stop the session and run again.`,
+      );
+    }
   }
-  const imported = JSON.parse(content.toString("utf8")) as Record<string, unknown>;
-  const merged: Record<string, unknown> = { ...existing };
-  for (const key of mergeKeys) {
-    if (!(key in imported)) continue;
-    merged[key] =
-      isPlainObject(existing[key]) && isPlainObject(imported[key]) ? { ...existing[key], ...imported[key] } : imported[key];
-  }
-  return Buffer.from(`${JSON.stringify(merged, null, 2)}\n`, "utf8");
 }
 
-function finalBytesFor(file: PlannedFile, agentDir: string, dest: string): Buffer {
-  const content = file.deferred === true ? readSourceBytes(file) : file.content;
-  if (file.mergeKeys !== undefined) {
-    return mergeJson(readTextFileInside(agentDir, dest), content, file.mergeKeys, dest);
+function runWriterInDocker(stagedDir: string, agentDir: string): { written: number; backedUp: number } {
+  if (imageConfig() === undefined) {
+    throw new AosError(`The ${IMAGE} image is not built, so aos cannot copy files into agent state yet. Run "aos image build" first.`);
   }
-  return content;
+  const ids = hostIds();
+  const result = spawnSync(
+    "docker",
+    [
+      ...dockerSelectionArgs(),
+      "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      ...PROXY_ENV_NAMES.flatMap((name) => ["--env", `${name}=`]),
+      "--user", `${ids.uid}:${ids.gid}`,
+      "-v", `${stagedDir}:/staged:ro`,
+      "-v", `${canonicalPath(agentDir)}:/state`,
+      "--entrypoint", "node",
+      IMAGE, "/staged/writer.mjs", "/staged", "/state",
+    ],
+    { encoding: "utf8", timeout: 600_000, maxBuffer: 10 * 1024 * 1024 },
+  );
+  const lastLine = result.stdout.trim().split("\n").filter(Boolean).pop() ?? "";
+  if (result.error !== undefined || result.status !== 0) {
+    const detail = (result.stderr.trim() || lastLine || result.error?.message || "docker failed").split("\n").slice(0, 3).join(" ");
+    throw new AosError(`Writing the imported files into ${agentDir} failed: ${detail}`);
+  }
+  try {
+    const parsed = JSON.parse(lastLine) as { written?: unknown; backedUp?: unknown };
+    return { written: typeof parsed.written === "number" ? parsed.written : 0, backedUp: typeof parsed.backedUp === "number" ? parsed.backedUp : 0 };
+  } catch {
+    throw new AosError(`The writer container returned an unreadable result, so aos cannot confirm the copy into ${agentDir}.`);
+  }
 }
-
-export function applyAgentImport(
-  files: readonly PlannedFile[],
-  agentDir: string,
-  backupDir: string,
-  guard?: () => void,
-): { written: number; backedUp: number } {
-  for (const file of files) assertSafeTarget(file.target);
-  // Validation pass: no writes until every target, merge source and backup slot is known good.
-  for (const file of files) {
-    const dest = join(agentDir, file.target);
-    const backupDest = join(backupDir, file.target);
-    checkComponentsInside(agentDir, dirname(dest));
-    checkComponentsInside(agentDir, dirname(backupDest));
-    const existing = lstatSync(dest, { throwIfNoEntry: false });
-    if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile())) {
-      throw new AosError(`${dest} is a symlink or not a regular file, so aos will not write through it. Remove it and run again.`);
-    }
-    const finalBytes = finalBytesFor(file, agentDir, dest);
-    if (existing !== undefined && !readFileNoFollow(dest).equals(finalBytes) && lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) {
-      throw new AosError(`${backupDest} already exists, so aos will not overwrite it. Remove the backup directory and run again.`);
-    }
-  }
-  let written = 0;
-  let backedUp = 0;
-  for (const file of files) {
-    guard?.();
-    const dest = join(agentDir, file.target);
-    const backupDest = join(backupDir, file.target);
-    ensureDirInside(agentDir, dirname(dest));
-    const finalBytes = finalBytesFor(file, agentDir, dest);
-    const desiredMode = file.executable ? 0o700 : 0o600;
-    const existing = lstatSync(dest, { throwIfNoEntry: false });
-    if (existing !== undefined) {
-      if (existing.isSymbolicLink() || !existing.isFile()) {
-        throw new AosError(`${dest} is a symlink or not a regular file, so aos will not write through it. Remove it and run again.`);
-      }
-      if (readFileNoFollow(dest).equals(finalBytes)) {
-        if ((existing.mode & 0o777) !== desiredMode) {
-          fixModeNoFollow(dest, desiredMode);
-          written++;
-        }
-        continue;
-      }
-    }
-    // Stage the replacement beside the destination, copy the live bytes to the
-    // backup slot, then publish with one atomic rename. The live name keeps the
-    // old file until the rename, so an interruption never leaves it missing.
-    const staged = `${dest}.aos-${randomBytes(8).toString("hex")}.tmp`;
-    writePrivateFileAtomic(staged, finalBytes, desiredMode);
-    let backedUpThisFile = false;
-    try {
-      if (existing !== undefined) {
-        ensureDirInside(agentDir, dirname(backupDest));
-        if (lstatSync(backupDest, { throwIfNoEntry: false }) !== undefined) {
-          throw new AosError(`${backupDest} already exists, so aos will not overwrite it. Remove the backup directory and run again.`);
-        }
-        writePrivateFileAtomic(backupDest, readFileNoFollow(dest), existing.mode & 0o777);
-        backedUpThisFile = true;
-      }
-      guard?.();
-      renameSync(staged, dest);
-    } catch (error) {
-      rmSync(staged, { force: true });
-      throw error;
-    }
-    if (backedUpThisFile) backedUp++;
-    written++;
-  }
-  return { written, backedUp };
-}
-
 function backupStamp(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
@@ -1291,9 +1538,6 @@ function assertStateOutsideDockerContext(paths: AosPaths): void {
     );
   }
 }
-
-const SESSIONS_RUNNING_REASON =
-  "an aos session is running, so aos will not write into its config while it could change files under it. Stop the session and run again.";
 
 export async function runHostImport(options: HostImportOptions): Promise<number> {
   const { paths, host, specs, ask, log } = options;
@@ -1349,18 +1593,13 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
     for (const line of formatAgentPlan(plan, agentDir)) log(line);
 
     const backupDir = join(agentDir, ".aos-backup", stamp);
-    const guard = () => {
-      if (options.sessionsRunning()) throw new AosError(`${spec.name}: ${SESSIONS_RUNNING_REASON}`);
-    };
     const apply = async (items: readonly PlannedItem[]) => {
-      // Hold the state lock for the whole write: a launch or login registering
-      // during the import waits for it, and any live marker refuses the write.
-      const result = await options.withStateLock(() => {
-        if (options.sessionsRunning()) throw new AosError(`${spec.name}: ${SESSIONS_RUNNING_REASON}`);
-        ensureAgentDirsAfterConsent(paths, spec);
-        const files = items.flatMap((item) => item.files);
-        return applyAgentImport(files, agentDir, backupDir, guard);
-      });
+      // The host only creates the mount root; every file write happens in the
+      // throwaway writer container (see writeFiles), never on host paths here.
+      options.assertNoRunningSession(agentDir);
+      ensureDirInside(paths.secrets, agentDir);
+      const files = items.flatMap((item) => item.files);
+      const result = await options.writeFiles(files, agentDir, `.aos-backup/${stamp}`);
       if (result.written > 0) log(`aos: copied ${result.written} files into ${displayPath(agentDir)}.`);
       else log(`aos: the ${spec.name} files in ${displayPath(agentDir)} are already up to date.`);
       if (result.backedUp > 0) log(`aos: saved ${result.backedUp} previous files in ${displayPath(backupDir)}.`);
@@ -1369,7 +1608,7 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
     };
 
     if (hasGroup(plan.config)) {
-      const question = `Copy the ${spec.name} config listed above? Changed files are moved to ${displayPath(backupDir)}/ first.`;
+      const question = `Copy the ${spec.name} config listed above? Changed files are first copied to ${displayPath(backupDir)}/, then replaced in place.`;
       if (await ask(question)) await apply(plan.config);
     }
     if (hasGroup(plan.credentials)) {
@@ -1408,8 +1647,15 @@ export function hostImportDeps(paths: AosPaths, hostEnv: NodeJS.ProcessEnv): Omi
     hostVersion: (spec) => readHostVersion(spec, hostEnv),
     npmHasVersion: (pkg, version) => npmHasVersion(pkg, version, hostEnv),
     imageBuilt: () => imageConfig() !== undefined,
-    sessionsRunning: () => hasLiveSessionMarker(paths.secrets),
-    withStateLock: (run) => withSecretsStateLock(paths.secrets, run),
+    assertNoRunningSession: (agentDir) => assertNoRunningSessionFor(agentDir),
+    writeFiles: async (files, agentDir, backupDirRel) => {
+      const stagedDir = stageImportFiles(files, backupDirRel);
+      try {
+        return runWriterInDocker(stagedDir, agentDir);
+      } finally {
+        rmSync(stagedDir, { recursive: true, force: true });
+      }
+    },
     pinAndRebuild: (updates) => buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates }),
     pinOnly: (updates) => {
       // Merge into the latest snapshot under the writer lock, so two pin-only
