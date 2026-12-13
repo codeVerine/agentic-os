@@ -6,6 +6,9 @@ import type { AgentSpec } from "../agents.ts";
 import { SANDBOX_HOME } from "../docker.ts";
 import { trustCodexProject } from "../trust.ts";
 import { OPENAI_KEYS } from "./providerKeys.ts";
+import { envOrHome, hostDir, hostFile, type HostContext } from "../hostReuseSpec.ts";
+
+const codexDir = (h: HostContext) => envOrHome(h, "CODEX_HOME", ".codex");
 
 export const codex: AgentSpec = {
   name: "codex",
@@ -47,6 +50,24 @@ export const codex: AgentSpec = {
   loginDefaultArgs: ["--device-auth"],
   loginHint:
     "Open the printed URL on the Mac and enter the code to sign in with the ChatGPT (Codex) subscription.",
+  hostReuse: {
+    versionArgs: ["codex", "--version"],
+    pathRewrites: (h) => [{ from: codexDir(h), to: `${SANDBOX_HOME}/.codex` }],
+    config: [
+      hostFile(codexDir, "config.toml", undefined, {
+        format: "toml",
+        rewrite: true,
+        mayHoldSecrets: true,
+        dropKeys: ["approval_policy", "sandbox_mode"],
+      }),
+      hostFile(codexDir, "AGENTS.md"),
+      hostFile(codexDir, "AGENTS.override.md"),
+      hostDir(codexDir, "prompts"),
+      hostDir(codexDir, "skills"),
+      hostDir(codexDir, "rules"),
+    ],
+    credentials: [hostFile(codexDir, "auth.json")],
+  },
   resume: {
     detect: (args) => args[0] === "resume",
     explicitSessionId: (args) => (args[0] === "resume" && args[1] !== undefined && !args[1].startsWith("-") ? args[1] : undefined),

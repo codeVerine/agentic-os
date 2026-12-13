@@ -73,6 +73,8 @@ const HOST_TOOL_VARS = {
     "npm_config_strict_ssl",
   ],
   curl: ["CURL_CA_BUNDLE"],
+  // Only the base vars: a version probe needs PATH and HOME, never the user's config or keys.
+  agent: [],
 } as const;
 
 export type HostTool = keyof typeof HOST_TOOL_VARS;

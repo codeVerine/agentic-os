@@ -28,10 +28,10 @@ const LOCK_POLL_MS = 50;
  * Writes a mode 0600 file through a sibling staging file and a rename, so a reader never sees a partial file.
  * The staging name is random and created exclusively, so a planted file or symlink under that name is never written through.
  */
-export function writePrivateFileAtomic(path: string, content: string): void {
+export function writePrivateFileAtomic(path: string, content: string | Uint8Array, mode = 0o600): void {
   const staging = `${path}.aos-${randomBytes(8).toString("hex")}.tmp`;
   try {
-    writeFileSync(staging, content, { mode: 0o600, flag: "wx" });
+    writeFileSync(staging, content, { mode, flag: "wx" });
     renameSync(staging, path);
   } catch (error) {
     rmSync(staging, { force: true });

@@ -122,6 +122,13 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
 
 ## Other protections
 
+- **Host import is one-way.** `aos host import` reads the Mac's agent config and writes copies into
+  `secrets/<agent>/`. It never writes to the Mac's agent directories, and nothing in a container can reach them.
+  The writer creates directories one component at a time with `lstat` checks, validates every target before the
+  first write, and refuses a symlinked target file, so a symlink planted by an agent cannot redirect a write.
+  Login files are copied only after a separate confirmation with the file list shown (default No), and the macOS
+  Keychain is never read.
+
 - **No privilege escalation in the container.** Every `docker run` aos starts uses `--cap-drop ALL` and
   `--security-opt no-new-privileges`, so the agent, its children and any other process in the container have
   `NoNewPrivs: 1` and an empty capability bounding set. The image build also strips every setuid and setgid

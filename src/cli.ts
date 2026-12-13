@@ -17,11 +17,14 @@ import { applyProtectionRuleset, parseRepoSlug } from "./ruleset.ts";
 import { mainCheckout } from "./git.ts";
 import { locateProject } from "./paths.ts";
 import { worktreeCommand } from "./worktreeCli.ts";
+import { hostImportDeps, runHostImport } from "./hostImport.ts";
 
 const USAGE = `Usage: aos <command>
 
-  aos init                            Create AOS_ROOT (default ~/AgenticOS) with secrets/ and an
-                                      optional projects/
+  aos init                            Create AOS_ROOT (default ~/AgenticOS) with secrets/ and an optional projects/, then
+                                      offer to reuse the agents on this Mac
+  aos host import [agent ...]         Offer to pin each agent to the version on this Mac and copy its
+                                      Mac config (and, after a separate question, its login) into secrets/
   aos doctor [--clean]                Check Docker, the aos-dev image, and per-agent secrets;
                                       --clean removes stopped aos containers left by older sessions
   aos image build [--agents=<list>] [docker build args]
@@ -76,9 +79,22 @@ async function main(argv: readonly string[]): Promise<number> {
     return launchAgent(agentSpec(command), rest, { paths, cwd: process.cwd(), hostEnv });
   }
   switch (command) {
-    case "init":
+    case "init": {
       initRoot(paths);
-      return 0;
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        console.log('\nRun "aos host import" in a terminal to reuse the agents installed on this Mac.');
+        return 0;
+      }
+      console.log("\naos can reuse the agents installed on this Mac: their versions, settings, MCP servers, skills and instructions.");
+      return runHostImport({ ...hostImportDeps(paths, hostEnv), specs: AGENT_SPECS });
+    }
+    case "host": {
+      const [sub, ...names] = rest;
+      if (sub !== "import") throw new AosError("Usage: aos host import [agent ...]");
+      const specs = names.length === 0 ? AGENT_SPECS : [...new Set(names)].map((name) => agentSpec(name));
+      if (!process.stdin.isTTY) throw new AosError("aos host import asks before it copies anything. Run it in a terminal.");
+      return runHostImport({ ...hostImportDeps(paths, hostEnv), specs });
+    }
     case "treehouse": {
       const [sub, ...flags] = rest;
       if (sub !== "install") throw new AosError('Usage: aos treehouse install [--force] [--version=X]');

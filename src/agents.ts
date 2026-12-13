@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import type { DefaultsFile } from "./defaults.ts";
 import { SANDBOX_HOME } from "./docker.ts";
 import { AosError } from "./errors.ts";
+import type { HostReuse } from "./hostReuseSpec.ts";
 import { agy } from "./agents/agy.ts";
 import { claude } from "./agents/claude.ts";
 import { codex } from "./agents/codex.ts";
@@ -104,6 +105,8 @@ export interface AgentSpec {
   readonly loginDefaultArgs: readonly string[];
   readonly loginHint: string;
   readonly resume: AgentResume;
+  /** How `aos host import` reuses the Mac install and config of this agent. Absent when not supported. */
+  readonly hostReuse?: HostReuse;
 }
 
 const NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
@@ -115,7 +118,7 @@ const PACKAGE_RE = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const MEMBER_RE = /^[A-Za-z0-9._-]+$/;
 
 /** Names that are aos commands, so no agent may use them. Keep in step with the `switch` in src/cli.ts. */
-export const RESERVED_AGENT_NAMES: readonly string[] = ["doctor", "github", "guard", "help", "image", "init", "secrets", "treehouse", "worktree"];
+export const RESERVED_AGENT_NAMES: readonly string[] = ["doctor", "github", "guard", "help", "host", "image", "init", "secrets", "treehouse", "worktree"];
 
 /** Every agent aos knows, in the order help text, doctor and the image list them. */
 export const AGENT_SPECS: readonly AgentSpec[] = [claude, codex, opencode, pi, commandCode, agy];
