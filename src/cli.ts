@@ -17,11 +17,14 @@ import { applyProtectionRuleset, parseRepoSlug } from "./ruleset.ts";
 import { mainCheckout } from "./git.ts";
 import { locateProject } from "./paths.ts";
 import { worktreeCommand } from "./worktreeCli.ts";
+import { hostImportDeps, runHostImport } from "./hostImport.ts";
 
 const USAGE = `Usage: aos <command>
 
-  aos init                            Create AOS_ROOT (default ~/AgenticOS) with secrets/ and an
-                                      optional projects/
+  aos init                            Create AOS_ROOT (default ~/AgenticOS) with secrets/ and an optional projects/;
+                                      prints the follow-up image build and host import commands
+  aos host import [agent ...]         Offer to pin each agent to the version on this Mac and copy its
+                                      Mac config (and, after a separate question, its login) into secrets/
   aos doctor [--clean]                Check Docker, the aos-dev image, and per-agent secrets;
                                       --clean removes stopped aos containers left by older sessions
   aos image build [--agents=<list>] [docker build args]
@@ -78,7 +81,15 @@ async function main(argv: readonly string[]): Promise<number> {
   switch (command) {
     case "init":
       initRoot(paths);
+      console.log('Run "aos image build" first, then "aos host import" to reuse the agents installed on this Mac.');
       return 0;
+    case "host": {
+      const [sub, ...names] = rest;
+      if (sub !== "import") throw new AosError("Usage: aos host import [agent ...]");
+      const specs = names.length === 0 ? AGENT_SPECS : [...new Set(names)].map((name) => agentSpec(name));
+      if (!process.stdin.isTTY || !process.stderr.isTTY) throw new AosError("aos host import asks before it copies anything. Run it in a terminal.");
+      return runHostImport({ ...hostImportDeps(paths, hostEnv), specs });
+    }
     case "treehouse": {
       const [sub, ...flags] = rest;
       if (sub !== "install") throw new AosError('Usage: aos treehouse install [--force] [--version=X]');

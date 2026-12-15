@@ -4,6 +4,9 @@ import { basename, dirname, join } from "node:path";
 import type { AgentSpec } from "../agents.ts";
 import { SANDBOX_HOME } from "../docker.ts";
 import { flagValue, hasFlag } from "./args.ts";
+import { envOrHome, hostDir, hostFile, type HostContext } from "../hostReuseSpec.ts";
+
+const claudeDir = (h: HostContext) => envOrHome(h, "CLAUDE_CONFIG_DIR", ".claude");
 import { ANTHROPIC_KEYS } from "./providerKeys.ts";
 
 export const claude: AgentSpec = {
@@ -37,6 +40,41 @@ export const claude: AgentSpec = {
   loginCommand: ["auth", "login"],
   loginDefaultArgs: [],
   loginHint: "Open the printed URL on the Mac, sign in with the Claude subscription, and paste the code back here.",
+  hostReuse: {
+    versionArgs: ["claude", "--version"],
+    pathRewrites: (h) => [{ from: claudeDir(h), to: `${SANDBOX_HOME}/.claude` }],
+    config: [
+      hostFile(claudeDir, "settings.json", undefined, {
+        format: "json",
+        rewrite: true,
+        mayHoldSecrets: true,
+        dropKeys: ["permissions.defaultMode", "skipDangerousModePermissionPrompt", "sandbox"],
+      }),
+      hostFile(claudeDir, "CLAUDE.md"),
+      hostDir(claudeDir, "agents"),
+      hostDir(claudeDir, "commands"),
+      hostDir(claudeDir, "skills"),
+      hostDir(claudeDir, "output-styles"),
+      hostDir(claudeDir, "hooks"),
+      hostFile(claudeDir, "plugins/installed_plugins.json", undefined, { format: "json", rewrite: true }),
+      hostFile(claudeDir, "plugins/known_marketplaces.json", undefined, { format: "json", rewrite: true }),
+      hostDir(claudeDir, "plugins/marketplaces"),
+      hostDir(claudeDir, "plugins/cache"),
+      {
+        kind: "file",
+        source: (h) => (h.env.CLAUDE_CONFIG_DIR?.trim() ? join(claudeDir(h), ".claude.json") : join(h.home, ".claude.json")),
+        root: (h) => (h.env.CLAUDE_CONFIG_DIR?.trim() ? claudeDir(h) : h.home),
+        target: ".claude.json",
+        format: "json",
+        jsonKeys: ["mcpServers"],
+        rewrite: true,
+        mayHoldSecrets: true,
+      },
+    ],
+    credentials: [hostFile(claudeDir, ".credentials.json")],
+    credentialHint:
+      'Claude Code on a Mac keeps its login in the Keychain, and aos does not read the Keychain. Run "aos secrets login claude" to log in the containers.',
+  },
   resume: {
     detect: (args) => hasFlag(args, "-r", "--resume", "-c", "--continue"),
     explicitSessionId: (args) => flagValue(args, "--resume") ?? flagValue(args, "-r"),

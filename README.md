@@ -182,11 +182,63 @@ While aos prepares a launch (image check, worktree, container start), it shows o
 spinner and the current step. It clears the line before the agent starts. It shows nothing extra when
 stdout or stderr is not a terminal.
 
+## Reuse the agents on this Mac
+
+`aos host import [agent ...]` reuses the agents installed on this Mac. Run it after `aos image build` (the
+copy step writes through a short-lived container from that image); `aos init` prints this reminder.
+For each agent (claude, codex, opencode and pi) aos shows a plan and asks before it copies or changes anything.
+Every question defaults to No, and nothing is asked or copied without a terminal. The plan and the questions are
+shown on stderr, so both the terminal that asks the questions and the one that shows the plan must be present;
+`aos host import` refuses to run otherwise.
+
+
+- Pin the agent CLI in the image to the version on this Mac, when that version is published on npm. The pin lives
+  in `docker/agents.lock.json`. `aos image update` and an aos upgrade reset pins to the aos defaults, so run
+  `aos host import` again after either to match this Mac.
+- Copy the agent config (settings, instructions, skills, commands, hooks, themes and similar directories) into
+  `secrets/<agent>/`. For Claude only the `mcpServers` of `~/.claude.json` are copied, merged into any existing
+  file; the rest of that file holds account and per-project host state. For OpenCode the Mac `config.json` is not
+  copied because aos owns that file; move those settings to `opencode.json` to import them.
+- Copy login files only after a separate question that lists the files. The Mac and the containers then share one
+  login. If that login uses a refresh token, the side that refreshes first can sign the other side out;
+  `aos secrets login <agent>` gives the containers their own login instead. Claude Code on a Mac keeps its login
+  in the Keychain, and aos never reads the Keychain, so that question does not appear for Claude.
+
+While copying, aos rewrites host-only values for the container: a loopback URL (`127.0.0.1`, `localhost`, `[::1]`
+or `0.0.0.0`, with a scheme) becomes `host.docker.internal`, and a path under the agent's Mac config directory
+becomes the matching container path. Other host paths stay as they are; the plan reports a count of them per
+file, never the values, because Mac
+binaries and paths do not exist in the Linux container. Keys that the Mac config reads from shell environment
+variables are not copied; put them in `secrets/env`. A few keys are dropped so sessions keep full autonomy:
+Claude `permissions.defaultMode`, `skipDangerousModePermissionPrompt` and `sandbox`, Codex `approval_policy` and
+`sandbox_mode`, OpenCode `permission`, and Pi `defaultProjectTrust`.
+
+The import is one-way: aos only reads the Mac agent directories and never writes to them. Changed files already in
+`secrets/<agent>/` are first copied to `secrets/<agent>/.aos-backup/<stamp>/`, and the live file is atomically
+replaced only after its replacement is fully written. Large items (over 2000 files or
+100 MB, or single files over 10 MB) are listed as not copied. Symlinks in the Mac config are not followed: a
+linked file or directory is listed as not copied (by its path in the tree), so a login file linked into a skill
+directory can never ride along with a config copy. A hard-linked file is refused the same way. The host never
+writes into the agent state tree directly: vetted files are passed to a short-lived container on stdin (no
+staging directory anywhere), and it copies the backups and atomically replaces the live files inside the
+state mount. If a session for the agent is still running when the copy starts, the import refuses; Docker must
+be reachable for the check and for the write container. The import also refuses an `AOS_ROOT` inside the install's
+`docker/` build context, so imported logins can never be sent to the Docker daemon as build context, and refuses
+an `AOS_ROOT` inside a git project folder or its `.git` directory, which a session could mount. Keep the aos state root outside projects.
+
+Re-running the import replaces config changes made since the last import, including entries aos itself added at
+launch (Codex project trust tables, for example), after backing the replaced files up. Launch adds its own
+entries back when a project is launched again. Start new sessions to use the imported config.
+
+With Docker engines other than Docker Desktop (for example Colima), a server on the Mac that listens only on
+127.0.0.1 can be out of reach at `host.docker.internal`. Make it listen on the Docker gateway address too.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `aos init` | Creates `AOS_ROOT` with an optional `projects/`, `secrets/` (0700), `secrets/env` (0600) and one login directory per agent. Safe to re-run; it resets the secrets permissions. |
+| `aos host import [agent ...]` | Offers to pin each agent to the version on this Mac and copy its Mac config into `secrets/<agent>/` (login files only after a separate question). See "Reuse the agents on this Mac". |
 | `aos doctor [--clean]` | Checks that Docker is reachable (including Docker Desktop's `~/.docker/run/docker.sock`), that `aos-dev:local` exists, matches your UID/GID and was built from this version of `docker/`, that `secrets/env` parses, whether GitHub access is configured and its key is usable, that `treehouse` is available (vendored `AOS_ROOT/bin/`, `AOS_TREEHOUSE_CMD` or `PATH`) and meets the minimum version, and which agents have a saved login or keys. It also reports stopped `aos-dev` containers left behind by sessions that could not clean up after themselves (for example after a `SIGKILL`, or a Docker restart, which shows as `Exited (255)`), and `aos doctor --clean` removes them. It only touches stopped containers that aos launched (labelled `aos.launch`) or old `sandcastle-*` containers from `aos-dev:local`, never a running session. |
 | `aos image build [--agents=<list>] [docker build args]` | Builds `aos-dev:local` from the generated Dockerfile (from `docker/Dockerfile.template` and `docker/agents.lock.json`) with `AGENT_UID`/`AGENT_GID` set to your Mac user, and labels it with a hash of the generated Dockerfile and `docker/` (except the lock file) and with its agent list. Launches, logins and `aos doctor` refuse an image whose labels do not match the installed aos, so rebuild after upgrading aos. |
 | `aos treehouse install [--force] [--version=X]` | Downloads the pinned treehouse release into `AOS_ROOT/bin/` (no sudo) and verifies it runs. Skipped when a working binary is already there unless `--force`. |

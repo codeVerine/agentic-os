@@ -122,6 +122,23 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
 
 ## Other protections
 
+- **Host import is one-way.** `aos host import` reads the Mac's agent config and writes copies into
+  `secrets/<agent>/`. It never writes to the Mac's agent directories, and nothing in a container can reach them.
+  Writes into agent state happen inside a throwaway container (no network, cap-drop ALL,
+  no-new-privileges, the Mac UID) that mounts only the agent state directory read-write and receives the batch
+  on stdin as one manifest; no staging directory exists on either side. Its writer creates directories one
+  component at a time with `lstat` checks, validates every relative target before the first write, and refuses
+  a symlinked target, so a symlink planted by an agent can only redirect the container inside its own mounts,
+  never the host. The host process itself only reads vetted Mac sources into memory; it performs no path
+  operations inside the agent state tree beyond creating the agent directory that the container mounts.
+  Symlinks and hard links in the Mac config are not followed either, so a login file linked into a config
+  directory cannot be copied without the separate login confirmation, and login bytes are read only after that
+  answer. Before it writes, the import checks with Docker for a running aos launch or login container mounting
+  that agent's state and refuses while one is running; a Docker failure also refuses, since the write container
+  needs Docker anyway. The import also refuses an
+  `AOS_ROOT` inside the Docker build context. Login files are copied only after a separate confirmation with the file list shown
+  (default No), and the macOS Keychain is never read.
+
 - **No privilege escalation in the container.** Every `docker run` aos starts uses `--cap-drop ALL` and
   `--security-opt no-new-privileges`, so the agent, its children and any other process in the container have
   `NoNewPrivs: 1` and an empty capability bounding set. The image build also strips every setuid and setgid

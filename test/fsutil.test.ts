@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { lockPathForFile, withFileLock, withSyncFileLock } from "../src/fsutil.ts";
+import { lockPathForFile, withFileLock, withSyncFileLock, writePrivateFileAtomic } from "../src/fsutil.ts";
+import { fileMode } from "./helpers.ts";
 
 describe("withFileLock", () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-fsutil-")));
@@ -73,5 +74,20 @@ describe("withSyncFileLock", () => {
     assert.equal(lockPathForFile(file), lockPathForFile(file));
     assert.ok(lockPathForFile(file).startsWith(tmpdir()));
     assert.notEqual(lockPathForFile(file), `${file}.lock`);
+  });
+});
+
+describe("writePrivateFileAtomic", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "aos-fsutil-write-")));
+  after(() => rmSync(base, { recursive: true, force: true }));
+
+  test("writes bytes with the requested mode and defaults to 0600", () => {
+    const bytesFile = join(base, "bytes.bin");
+    writePrivateFileAtomic(bytesFile, new Uint8Array([0, 1, 2]), 0o700);
+    assert.deepEqual([...readFileSync(bytesFile)], [0, 1, 2]);
+    assert.equal(fileMode(bytesFile), 0o700);
+    const textFile = join(base, "text.txt");
+    writePrivateFileAtomic(textFile, "hi");
+    assert.equal(fileMode(textFile), 0o600);
   });
 });
