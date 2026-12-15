@@ -22,7 +22,6 @@ import {
   rewriteForContainer,
   runHostImport,
   stripJsonc,
-  sweepLeftoverHostImportWriters,
   MAX_FILE_BYTES,
   type HostImportOptions,
 } from "../src/hostImport.ts";
@@ -605,6 +604,50 @@ describe("writer manifest and docker cleanup", () => {
     assert.deepEqual(readdirSync(stateDir), ["a.txt"], "no partial file, temp file, or backup is left behind");
   });
 
+  test("stdin closing after the first file publishes leaves it complete and the next file untouched", async () => {
+    const stateDir = join(base, "manifest-mid-batch-close");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "a.txt"), "original-a");
+    writeFileSync(join(stateDir, "b.txt"), "original-b");
+    const big = Buffer.alloc(8 * 1024 * 1024, 0x61);
+    const files: PlannedFile[] = [
+      { source: "/x", realSource: "/x", target: "a.txt", content: big, executable: false },
+      { source: "/y", realSource: "/y", target: "b.txt", content: Buffer.from("changed-b"), executable: false },
+    ];
+    const manifest = buildWriterManifest(files, ".aos-backup/x");
+    const { child, closed, output } = spawnWriter(stateDir);
+    child.stdin.write(manifest);
+    try {
+      // Freeze the writer while its first 8MB file is in flight, close stdin, then resume:
+      // EOF is pending when it reaches the between-files check, so b.txt is never touched.
+      const backupDir = join(stateDir, ".aos-backup", "x");
+      const tmpSeen = () => [stateDir, backupDir].some((dir) => existsSync(dir) && readdirSync(dir).some((n) => n.includes(".tmp")));
+      const deadline = Date.now() + 10_000;
+      while (!tmpSeen()) {
+        if (Date.now() > deadline) throw new Error(`writer temp file never appeared: ${output().stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      child.kill("SIGSTOP");
+      child.stdin.end();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      child.kill("SIGCONT");
+    } catch (error) {
+      child.kill("SIGKILL");
+      throw error;
+    }
+    let hangTimer: NodeJS.Timeout | undefined;
+    const hung = new Promise<never>((_, reject) => { hangTimer = setTimeout(() => reject(new Error("writer did not abort after stdin closed mid-batch")), 10_000); });
+    const status = await Promise.race([closed, hung]).finally(() => clearTimeout(hangTimer));
+    assert.notEqual(status, 0, output().stderr);
+    assert.match(output().stderr, /stdin closed before the copy finished/);
+    assert.ok(readFileSync(join(stateDir, "a.txt")).equals(big), "first file is published complete");
+    assert.equal(readFileSync(join(stateDir, ".aos-backup", "x", "a.txt"), "utf8"), "original-a");
+    assert.equal(readFileSync(join(stateDir, "b.txt"), "utf8"), "original-b", "second file is untouched");
+    const leftovers = [join(stateDir, "a.txt"), join(stateDir, "b.txt")].flatMap((f) => readdirSync(dirname(f))).filter((n) => n.includes(".tmp"));
+    assert.deepEqual(leftovers, [], "no temp files remain");
+    assert.deepEqual(readdirSync(join(stateDir, ".aos-backup", "x")), ["a.txt"]);
+  });
+
   test("the writer deadline stops a manifest that never completes", async () => {
     const stateDir = join(base, "manifest-deadline");
     mkdirSync(stateDir, { recursive: true });
@@ -673,10 +716,11 @@ describe("writer manifest and docker cleanup", () => {
     assert.equal(existsSync(join(paths.root, "import-staging")), false);
   });
 
-  test("SIGINT during a blocked writer removes it and exits 130 instead of hanging", async () => {
-    const { paths } = fakeHome("signalwriter");
+  // Starts a driver process whose fake-Docker writer blocks until signalled.
+  async function startBlockedWriter(name: string, extraEnv: Record<string, string>) {
+    const { paths } = fakeHome(name);
     mkdirSync(join(paths.root, "secrets"), { recursive: true });
-    const fakeDir = mkdtempSync(join(base, "fakebin-signal-"));
+    const fakeDir = mkdtempSync(join(base, `fakebin-${name}-`));
     const labels = imageLabels(["claude", "codex", "opencode", "pi"]);
     const uidGid = `${process.getuid!()}:${process.getgid!()}`;
     const fakeScript = [
@@ -687,8 +731,8 @@ describe("writer manifest and docker cleanup", () => {
       'if (args.includes("context")) process.exit(1);',
       'if (args[0] === "image") { console.log(JSON.stringify({ Id: "sha256:fake000", Config: { User: ' + JSON.stringify(uidGid) + ", Labels: " + JSON.stringify(labels) + " } })); process.exit(0); }",
       'if (args.includes("run")) { fs.writeFileSync(process.env.FAKE_READY, "ready"); fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify(args)); process.stdin.resume(); setInterval(() => {}, 1000); return; }',
-      'if (args.includes("rm")) { fs.appendFileSync(process.env.FAKE_RM_LOG, JSON.stringify(args) + "\\n"); process.exit(0); }',
-      'if (args[0] === "inspect") { process.stderr.write("Error response from daemon: No such object\\n"); process.exit(1); }',
+      'if (args.includes("rm")) { if (process.env.FAKE_RM_SLEEP) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_RM_SLEEP)); fs.appendFileSync(process.env.FAKE_RM_LOG, JSON.stringify(args) + "\\n"); process.exit(process.env.FAKE_RM_FAIL ? 1 : 0); }',
+      'if (args[0] === "inspect") { if (process.env.FAKE_INSPECT_UNKNOWN) { process.stderr.write("failed to connect to the docker API\\n"); } else { process.stderr.write("Error response from daemon: No such object\\n"); } process.exit(1); }',
       "process.exit(0);",
     ].join("\n");
     const fakePath = join(fakeDir, "docker");
@@ -711,71 +755,66 @@ describe("writer manifest and docker cleanup", () => {
       'console.log("write-ok");',
     ].join("\n"));
     const child = spawn(process.execPath, [driverPath, paths.root], {
-      env: { ...process.env, PATH: `${fakeDir}:${process.env.PATH ?? ""}`, FAKE_READY: readyPath, FAKE_LOG: logPath, FAKE_RM_LOG: rmLogPath },
+      env: { ...process.env, PATH: `${fakeDir}:${process.env.PATH ?? ""}`, FAKE_READY: readyPath, FAKE_LOG: logPath, FAKE_RM_LOG: rmLogPath, ...extraEnv },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let driverOutput = "";
     child.stdout.on("data", (chunk: Buffer) => { driverOutput += chunk; });
     child.stderr.on("data", (chunk: Buffer) => { driverOutput += chunk; });
     const closed = new Promise<{ code: number | null; signal: string | null }>((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(readyPath)) {
+      if (child.exitCode !== null) throw new Error(`driver exited before its writer blocked: ${driverOutput}`);
+      if (Date.now() > deadline) throw new Error(`fake docker writer never blocked: ${driverOutput}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return { child, closed, output: () => driverOutput, rmLogPath };
+  }
+
+  async function awaitDriverExit(h: Awaited<ReturnType<typeof startBlockedWriter>>): Promise<{ code: number | null }> {
+    let hangTimer: NodeJS.Timeout | undefined;
+    const hung = new Promise<never>((_, reject) => { hangTimer = setTimeout(() => reject(new Error(`driver hung: ${h.output()}`)), 15_000); });
+    return await Promise.race([h.closed, hung]).finally(() => clearTimeout(hangTimer));
+  }
+
+  function assertWriterRemoved(h: Awaited<ReturnType<typeof startBlockedWriter>>): void {
+    const removed = readFileSync(h.rmLogPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    assert.ok(removed.some((args) => args.includes("rm") && args.some((arg) => arg.startsWith(`aos-host-import-${h.child.pid}-`))), JSON.stringify(removed));
+  }
+
+  function killIfRunning(h: Awaited<ReturnType<typeof startBlockedWriter>>): void {
+    if (h.child.exitCode === null && h.child.signalCode === null) h.child.kill("SIGKILL");
+  }
+
+  test("SIGINT during a blocked writer removes it and exits 130 instead of hanging", async () => {
+    const h = await startBlockedWriter("signalwriter", {});
     try {
-      const deadline = Date.now() + 15_000;
-      while (!existsSync(readyPath)) {
-        if (Date.now() > deadline) throw new Error(`fake docker writer never blocked: ${driverOutput}`);
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      child.kill("SIGINT");
-      let hangTimer: NodeJS.Timeout | undefined;
-      const hung = new Promise<never>((_, reject) => { hangTimer = setTimeout(() => reject(new Error(`driver hung after SIGINT: ${driverOutput}`)), 10_000); });
-      const result = await Promise.race([closed, hung]).finally(() => clearTimeout(hangTimer));
-      assert.equal(result.code, 130, driverOutput);
-      const removed = readFileSync(rmLogPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
-      assert.ok(removed.some((args) => args.includes("rm") && args.some((arg) => arg.startsWith(`aos-host-import-${child.pid}-`))), JSON.stringify(removed));
+      h.child.kill("SIGINT");
+      const result = await awaitDriverExit(h);
+      assert.equal(result.code, 130, h.output());
+      assertWriterRemoved(h);
+      assert.doesNotMatch(h.output(), /could not confirm/);
     } finally {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      killIfRunning(h);
     }
   });
 
-  test("the sweep removes leftover writers but leaves a concurrent import's writer", () => {
-    const fakeDir = mkdtempSync(join(base, "fakebin-sweep-"));
-    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-    const namesPath = join(fakeDir, "names");
-    const rmLogPath = join(fakeDir, "rm.log");
-    const deadName = "aos-host-import-999999999-deadbeef";
-    const liveName = `aos-host-import-${sleeper.pid}-cafebabe`;
-    const ownName = `aos-host-import-${process.pid}-0123abcd`;
-    writeFileSync(namesPath, [`/${deadName}`, liveName, ownName, "aos-host-import-notapid", "some-other-container"].join("\n") + "\n");
-    const fakeScript = [
-      "#!/usr/bin/env node",
-      'const fs = require("node:fs");',
-      "let args = process.argv.slice(2);",
-      'if (args[0] === "--context") args = args.slice(2);',
-      'if (args.includes("context")) process.exit(1);',
-      'if (args[0] === "ps") { process.stdout.write(fs.readFileSync(process.env.FAKE_NAMES, "utf8")); process.exit(0); }',
-      'if (args.includes("rm")) { fs.appendFileSync(process.env.FAKE_RM_LOG, JSON.stringify(args) + "\\n"); process.exit(0); }',
-      "process.exit(0);",
-    ].join("\n");
-    const fakePath = join(fakeDir, "docker");
-    writeFileSync(fakePath, fakeScript);
-    chmodSync(fakePath, 0o755);
-    const originalPath = process.env.PATH;
+  test("a second SIGINT during cancellation cleanup does not skip removal, and unconfirmed removal warns", async () => {
+    const h = await startBlockedWriter("signalwriter2", { FAKE_RM_SLEEP: "1500", FAKE_RM_FAIL: "1", FAKE_INSPECT_UNKNOWN: "1" });
     try {
-      process.env.PATH = `${fakeDir}:${originalPath ?? ""}`;
-      process.env.FAKE_NAMES = namesPath;
-      process.env.FAKE_RM_LOG = rmLogPath;
-      sweepLeftoverHostImportWriters();
-      const removed = readFileSync(rmLogPath, "utf8").trim().split("\n").map((line) => {
-        const args = JSON.parse(line) as string[];
-        return args[args.indexOf("-f") + 1];
-      }).sort();
-      assert.deepEqual(removed, [deadName, ownName].sort());
+      h.child.kill("SIGINT");
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      h.child.kill("SIGINT");
+      const result = await awaitDriverExit(h);
+      assert.equal(result.code, 130, h.output());
+      assertWriterRemoved(h);
+      assert.match(h.output(), /could not confirm the writer container aos-host-import-/);
+      assert.ok(h.output().includes(`docker rm -f aos-host-import-${h.child.pid}-`), h.output());
     } finally {
-      process.env.PATH = originalPath;
-      delete process.env.FAKE_NAMES;
-      delete process.env.FAKE_RM_LOG;
-      sleeper.kill("SIGKILL");
+      killIfRunning(h);
     }
   });
+
 });
 
 
@@ -810,7 +849,6 @@ describe("runHostImport", () => {
     writeFileSync(join(piDir, "auth.json"), '{"token":"pi"}');
     const questions: string[] = [];
     const logs: string[] = [];
-    let sweeps = 0;
     const rebuildBatches: [string, string][][] = [];
     const queue = [...answers];
     const options: HostImportOptions = {
@@ -824,7 +862,6 @@ describe("runHostImport", () => {
       hostVersion: (spec) => (spec.name === "claude" ? "9.9.9" : "8.8.8"),
       npmHasVersion: () => true,
       imageBuilt: () => true,
-      sweepLeftoverWriters: () => { sweeps++; },
       assertNoRunningSession: () => {},
       writeFiles: async (files, agentDir, backupDirRel) => {
         let written = 0;
@@ -858,14 +895,13 @@ describe("runHostImport", () => {
       now: () => new Date(2026, 0, 2, 3, 4, 5),
       log: (line) => logs.push(line),
     };
-    return { home, paths, questions, logs, rebuildBatches, options, sweepCount: () => sweeps, agentDir: (n: string) => join(paths.secrets, n) };
+    return { home, paths, questions, logs, rebuildBatches, options, agentDir: (n: string) => join(paths.secrets, n) };
   }
 
   test("all No copies nothing, creates no agent directory, and pins nothing", async () => {
     const ctx = setup("run-no", [false, false, false, false]);
     const status = await runHostImport(ctx.options);
     assert.equal(status, 0);
-    assert.equal(ctx.sweepCount(), 1, "leftover writers are swept at the start of the import");
     assert.equal(existsSync(join(ctx.agentDir("claude"), "settings.json")), false);
     assert.equal(existsSync(ctx.agentDir("claude")), false);
     assert.deepEqual(ctx.rebuildBatches, []);

@@ -141,8 +141,11 @@ an interpreter under a Mac-only path such as `/opt/homebrew`, a `core.hooksPath`
   finishes and passes its own 600 second timeout to the writer as a deadline, so a writer whose host dies
   (SIGKILL included) stops between files rather than hanging; each file still lands by fsync-then-rename, so
   a stopped copy never leaves a torn file. SIGINT, SIGTERM and SIGHUP are forwarded to the Docker client
-  process group and the writer is removed by name. As a backstop, the next import sweeps leftover writers by
-  their `aos-host-import-<pid>-` name, skipping writers whose host pid is still running.
+  process group and the writer is removed by name, with a bounded confirmation (and a warning naming the
+  writer when removal cannot be confirmed) before the host exits. If the host is killed outright, no cleanup
+  runs and none is needed: the orphaned client's stdin closes, so the writer stops at the next file boundary,
+  and the deadline ends it regardless. No later sweep is used, because on a shared daemon a name-based sweep
+  cannot tell this host's leftovers from another client's live writers.
 
 - **No privilege escalation in the container.** Every `docker run` aos starts uses `--cap-drop ALL` and
   `--security-opt no-new-privileges`, so the agent, its children and any other process in the container have
