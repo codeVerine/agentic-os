@@ -15,7 +15,7 @@ import {
   buildWriterManifest,
   hostImportDeps,
   isConfirmedGone,
-  mountsIncludeAgent,
+  mountsOverlapAgent,
   parseHostVersion,
   planAgentImport,
   rewriteForContainer,
@@ -44,6 +44,12 @@ function fakeHome(name: string): { home: string; host: HostContext; paths: Retur
 function specByName(name: string): AgentSpec {
   return AGENT_SPECS.find((s) => s.name === name)!;
 }
+
+function runWriterRaw(manifest: string, stateDir: string): { status: number | null; stderr: string } {
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir], { input: manifest, encoding: "utf8" });
+  return { status: result.status, stderr: result.stderr ?? "" };
+}
+
 
 /** Runs the real container writer script on the host against a fake state tree, manifest on stdin. */
 function runWriter(files: readonly PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): { written: number; backedUp: number } {
@@ -173,11 +179,46 @@ describe("rewriteForContainer", () => {
     assert.match(plainResult.text, /\/Users\/u\/.claude\/hooks\/flag/);
   });
 
-  test("mountsIncludeAgent matches the agent tree and its subdirectories only", () => {
-    assert.equal(mountsIncludeAgent(["/tmp/x/secrets/claude"], "/tmp/x/secrets/claude"), true);
-    assert.equal(mountsIncludeAgent(["/tmp/x/secrets/claude/config"], "/tmp/x/secrets/claude"), true);
-    assert.equal(mountsIncludeAgent(["/tmp/x/secrets/codex", "/tmp/x/secrets/claude-other"], "/tmp/x/secrets/claude"), false);
-    assert.equal(mountsIncludeAgent([], "/tmp/x/secrets/claude"), false);
+  test("mountsOverlapAgent matches equal, descendant and ancestor mounts, with component boundaries", () => {
+    assert.equal(mountsOverlapAgent(["/tmp/x/secrets/claude"], "/tmp/x/secrets/claude"), true);
+    assert.equal(mountsOverlapAgent(["/tmp/x/secrets/claude/config"], "/tmp/x/secrets/claude"), true);
+    assert.equal(mountsOverlapAgent(["/tmp/x"], "/tmp/x/secrets/claude"), true);
+    assert.equal(mountsOverlapAgent(["/tmp/x/secrets"], "/tmp/x/secrets/claude"), true);
+    assert.equal(mountsOverlapAgent(["/tmp/x/secrets/codex", "/tmp/x/secrets/claude-other"], "/tmp/x/secrets/claude"), false);
+    assert.equal(mountsOverlapAgent(["/tmp/x/secrets/claude-other"], "/tmp/x/secrets/claude"), false);
+    assert.equal(mountsOverlapAgent([], "/tmp/x/secrets/claude"), false);
+  });
+
+  test("a truncated manifest writes nothing and echoes no sentinel bytes", () => {
+    const stateDir = join(base, "manifest-trunc");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "a.txt"), "original");
+    const truncated =
+      '{"backupDir":".aos-backup/x","entries":[{"target":"a.txt","mode":384,"contentBase64":"aGk="},{"target":"b.txt","mode":384,"contentBase64":"U0VOVElORUwyMTIzNDU2Nzg5';
+    const result = runWriterRaw(truncated, stateDir);
+    assert.notEqual(result.status, 0);
+    assert.ok(!result.stderr.includes("U0VOVElORU"), result.stderr);
+    assert.equal(readFileSync(join(stateDir, "a.txt"), "utf8"), "original");
+    assert.equal(existsSync(join(stateDir, "b.txt")), false);
+  });
+
+  test("a malformed merge payload fails with a content-free message", () => {
+    const stateDir = join(base, "manifest-merge");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, ".claude.json"), "{}");
+    const manifest = JSON.stringify({
+      backupDir: ".aos-backup/x",
+      entries: [{ target: ".claude.json", mode: 384, mergeKeys: ["mcpServers"], contentBase64: Buffer.from("{SENTINELMERGE").toString("base64") }],
+    });
+    const result = runWriterRaw(manifest, stateDir);
+    assert.notEqual(result.status, 0);
+    assert.ok(!result.stderr.includes("SENTINELMERGE"), result.stderr);
+    assert.equal(readFileSync(join(stateDir, ".claude.json"), "utf8"), "{}");
+  });
+
+  test("the aggregate manifest budget refuses before encoding, with no writes", () => {
+    const file: PlannedFile = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.alloc(6), executable: false };
+    assert.throws(() => buildWriterManifest([file, { ...file, target: "b.txt" }], ".aos-backup/x", 8), /nothing was written/);
   });
 
 
@@ -493,11 +534,6 @@ describe("formatAgentPlan", () => {
 });
 
 describe("writer manifest and docker cleanup", () => {
-  function runWriterRaw(manifest: string, stateDir: string): { status: number | null; stderr: string } {
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir], { input: manifest, encoding: "utf8" });
-    return { status: result.status, stderr: result.stderr ?? "" };
-  }
-
   test("the writer refuses unsafe manifest targets and modes before writing", () => {
     const stateDir = join(base, "manifest-state");
     mkdirSync(stateDir, { recursive: true });
@@ -557,7 +593,7 @@ describe("writer manifest and docker cleanup", () => {
     writeFileSync(fakePath, fakeScript);
     chmodSync(fakePath, 0o755);
     const logPath = join(fakeDir, "run-args.json");
-    const file: PlannedFile = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("hi"), executable: false };
+    const file: PlannedFile = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("SENTINELBYTES"), executable: false };
     const originalPath = process.env.PATH;
     try {
       process.env.PATH = `${fakeDir}:${originalPath ?? ""}`;
@@ -567,6 +603,7 @@ describe("writer manifest and docker cleanup", () => {
       await assert.rejects(() => deps.writeFiles([file], agentDir, ".aos-backup/x"), /boom/);
       const runArgs = JSON.parse(readFileSync(logPath, "utf8")) as string[];
       assert.ok(runArgs.some((a) => a.startsWith("aos-host-import-")), "writer container is named");
+      assert.ok(!JSON.stringify(runArgs).includes("SENTINEL"), "payload bytes stay out of argv");
       assert.ok(!runArgs.some((a) => a === "-v"), "writer uses --mount binds, not -v");
       process.env.FAKE_DOCKER_MODE = "unknown";
       await assert.rejects(() => deps.writeFiles([file], agentDir, ".aos-backup/x"), /could not be confirmed stopped/);
@@ -746,6 +783,17 @@ describe("runHostImport", () => {
     } finally {
       rmSync(paths.root, { recursive: true, force: true });
     }
+  });
+
+  test("an AOS_ROOT inside a git work tree is refused", async () => {
+    const ctx = setup("run-gittree", []);
+    const { execFileSync } = await import("node:child_process");
+    const project = join(base, "gitproj");
+    mkdirSync(project, { recursive: true });
+    execFileSync("git", ["init", "--quiet", project]);
+    const paths = aosPaths(join(project, "aosroot"));
+    mkdirSync(join(paths.root, "secrets"), { recursive: true });
+    await assert.rejects(() => runHostImport({ ...ctx.options, paths }), /inside a git project folder/);
   });
 
   test("stat sanity for the fixture tree", () => {

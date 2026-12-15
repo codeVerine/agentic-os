@@ -1362,7 +1362,8 @@ function mergeBytes(dest, content, mergeKeys) {
     if (!isPlainObject(parsed)) fail(dest + " is not a JSON object. Fix or remove it, then run again.");
     existing = parsed;
   }
-  const imported = JSON.parse(content.toString("utf8"));
+  let imported;
+  try { imported = JSON.parse(content.toString("utf8")); } catch { fail("the staged merge payload for " + dest + " is not valid JSON"); }
   const merged = { ...existing };
   for (const key of mergeKeys) {
     if (!(key in imported)) continue;
@@ -1371,7 +1372,7 @@ function mergeBytes(dest, content, mergeKeys) {
   return Buffer.from(JSON.stringify(merged, null, 2) + "\\n", "utf8");
 }
 let manifest;
-try { manifest = JSON.parse(readFileSync(0, "utf8")); } catch (e) { fail("could not read the writer manifest from stdin: " + e.message); }
+try { manifest = JSON.parse(readFileSync(0, "utf8")); } catch { fail("could not read the writer manifest from stdin"); }
 if (!safeTarget(manifest.backupDir) || !Array.isArray(manifest.entries)) fail("the writer manifest is malformed");
 const prepared = [];
 for (const entry of manifest.entries) {
@@ -1453,7 +1454,15 @@ function readDeferredSource(file: PlannedFile): Buffer {
  * {target, mode, contentBase64, mergeKeys?} entries. Contents travel only in
  * this payload: never on disk, never in argv or env, never in logs.
  */
-export function buildWriterManifest(files: readonly PlannedFile[], backupDirRel: string): string {
+export const MAX_MANIFEST_BYTES = 100 * 1024 * 1024;
+
+export function buildWriterManifest(files: readonly PlannedFile[], backupDirRel: string, maxBytes: number = MAX_MANIFEST_BYTES): string {
+  const totalBytes = files.reduce((sum, file) => sum + (file.deferred === true ? (file.size ?? 0) : file.content.length), 0);
+  if (totalBytes > maxBytes) {
+    throw new AosError(
+      `These files total ${Math.round(totalBytes / 1024 / 1024)} MB, over the ${Math.round(maxBytes / 1024 / 1024)} MB aos can send to the writer container at once, so nothing was written. Import one agent at a time.`,
+    );
+  }
   const entries = files.map((file) => {
     const content = file.deferred === true ? readDeferredSource(file) : file.content;
     return {
@@ -1471,12 +1480,12 @@ export function isConfirmedGone(inspectOk: boolean, stderr: string): boolean {
   return !inspectOk && /no such (object|container)/i.test(stderr);
 }
 
-/** Pure mount check behind the running-session refusal. */
-export function mountsIncludeAgent(mountSources: readonly string[], agentDir: string): boolean {
+/** Pure mount check behind the running-session refusal: any overlap in either direction conflicts. */
+export function mountsOverlapAgent(mountSources: readonly string[], agentDir: string): boolean {
   const realAgent = canonicalPath(agentDir);
   return mountSources.some((source) => {
     const real = canonicalPath(source);
-    return real === realAgent || real.startsWith(realAgent + sep);
+    return real === realAgent || real.startsWith(realAgent + sep) || realAgent.startsWith(real + sep);
   });
 }
 
@@ -1504,7 +1513,7 @@ export function assertNoRunningSessionFor(agentDir: string): void {
     } catch {
       throw new AosError(`aos could not read a running container's mounts, so it will not write into ${agentDir}.`);
     }
-    if (mountsIncludeAgent(sources, agentDir)) {
+    if (mountsOverlapAgent(sources, agentDir)) {
       throw new AosError(
         `An aos session for this agent is still running, so aos will not write into ${agentDir} while it could change files. Stop the session and run again.`,
       );
@@ -1572,6 +1581,21 @@ function npmPackageOf(spec: AgentSpec): string | undefined {
   return spec.image.install.kind === "npm" ? spec.image.install.package : undefined;
 }
 
+/**
+ * Refuses when the state root itself sits inside a git work tree: a project
+ * folder like that can be bind-mounted by a session (possibly one already
+ * running for another agent), exposing imported logins to that session.
+ */
+export function assertStateRootOutsideGitTree(paths: AosPaths): void {
+  const result = spawnSync("git", ["-C", paths.root, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8", timeout: 10_000 });
+  if (result.status === 0 && result.stdout.trim() === "true") {
+    throw new AosError(
+      `AOS_ROOT (${paths.root}) is inside a git project folder, so an agent session using that project could read imported logins from it. ` +
+        `Keep the aos state root (default ~/AgenticOS) outside project folders, then run again.`,
+    );
+  }
+}
+
 function assertStateOutsideDockerContext(paths: AosPaths): void {
   const root = canonicalPath(paths.root);
   const context = canonicalPath(DOCKER_CONTEXT_DIR);
@@ -1586,6 +1610,7 @@ export async function runHostImport(options: HostImportOptions): Promise<number>
   const { paths, host, specs, ask, log } = options;
   assertStateOutsideDockerContext(paths);
   assertInitialised(paths);
+  assertStateRootOutsideGitTree(paths);
   log("Reuse the agents installed on this Mac.");
   log('Nothing is copied or changed until you answer "y". Every question defaults to No.');
   const pins = options.currentPins();
