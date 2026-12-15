@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { after, describe, test } from "node:test";
 import { AGENT_SPECS, type AgentPin, type AgentSpec } from "../src/agents.ts";
 import { DOCKER_CONTEXT_DIR } from "../src/docker.ts";
@@ -46,18 +46,42 @@ function specByName(name: string): AgentSpec {
   return AGENT_SPECS.find((s) => s.name === name)!;
 }
 
-function runWriterRaw(manifest: string, stateDir: string): { status: number | null; stderr: string } {
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir], { input: manifest, encoding: "utf8" });
-  return { status: result.status, stderr: result.stderr ?? "" };
+/**
+ * Runs the real container writer script on the host against a fake state tree.
+ * Like the real host, stdin stays open until the writer exits: closing it
+ * early is the writer's abort signal, not the end of the manifest.
+ */
+async function runWriterRaw(manifest: string, stateDir: string, extraArgs: readonly string[] = []): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir, ...extraArgs], { stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => { stdout += chunk; });
+  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk; });
+  child.stdin.on("error", () => {});
+  const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+  child.stdin.write(manifest.endsWith("\n") ? manifest : manifest + "\n");
+  const status = await closed;
+  try { child.stdin.end(); } catch { /* already gone */ }
+  return { status, stdout, stderr };
 }
 
-
-/** Runs the real container writer script on the host against a fake state tree, manifest on stdin. */
-function runWriter(files: readonly PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): { written: number; backedUp: number } {
+async function runWriter(files: readonly PlannedFile[], stateDir: string, backupRel = ".aos-backup/test"): Promise<{ written: number; backedUp: number }> {
   const manifest = buildWriterManifest(files, backupRel);
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir], { input: manifest, encoding: "utf8" });
+  const result = await runWriterRaw(manifest, stateDir);
   if (result.status !== 0) throw new Error((result.stderr || result.stdout || "").trim());
   return JSON.parse(result.stdout.trim().split("\n").pop()!) as { written: number; backedUp: number };
+}
+
+/** Spawns the writer directly so a test can close its stdin mid-batch. */
+function spawnWriter(stateDir: string, extraArgs: readonly string[] = []) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, stateDir, ...extraArgs], { stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => { stdout += chunk; });
+  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk; });
+  child.stdin.on("error", () => {});
+  const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+  return { child, closed, output: () => ({ stdout, stderr }) };
 }
 
 describe("parseHostVersion", () => {
@@ -190,20 +214,20 @@ describe("rewriteForContainer", () => {
     assert.equal(mountsOverlapAgent([], "/tmp/x/secrets/claude"), false);
   });
 
-  test("a truncated manifest writes nothing and echoes no sentinel bytes", () => {
+  test("a truncated manifest writes nothing and echoes no sentinel bytes", async () => {
     const stateDir = join(base, "manifest-trunc");
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, "a.txt"), "original");
     const truncated =
       '{"backupDir":".aos-backup/x","entries":[{"target":"a.txt","mode":384,"contentBase64":"aGk="},{"target":"b.txt","mode":384,"contentBase64":"U0VOVElORUwyMTIzNDU2Nzg5';
-    const result = runWriterRaw(truncated, stateDir);
+    const result = await runWriterRaw(truncated, stateDir);
     assert.notEqual(result.status, 0);
     assert.ok(!result.stderr.includes("U0VOVElORU"), result.stderr);
     assert.equal(readFileSync(join(stateDir, "a.txt"), "utf8"), "original");
     assert.equal(existsSync(join(stateDir, "b.txt")), false);
   });
 
-  test("a malformed merge payload fails with a content-free message", () => {
+  test("a malformed merge payload fails with a content-free message", async () => {
     const stateDir = join(base, "manifest-merge");
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, ".claude.json"), "{}");
@@ -211,7 +235,7 @@ describe("rewriteForContainer", () => {
       backupDir: ".aos-backup/x",
       entries: [{ target: ".claude.json", mode: 384, mergeKeys: ["mcpServers"], contentBase64: Buffer.from("{SENTINELMERGE").toString("base64") }],
     });
-    const result = runWriterRaw(manifest, stateDir);
+    const result = await runWriterRaw(manifest, stateDir);
     assert.notEqual(result.status, 0);
     assert.ok(!result.stderr.includes("SENTINELMERGE"), result.stderr);
     assert.equal(readFileSync(join(stateDir, ".claude.json"), "utf8"), "{}");
@@ -365,7 +389,7 @@ describe("planAgentImport and the container writer", () => {
     assert.ok(plan.config.some((i) => i.changes.includes("removed permission (aos sessions keep full autonomy)")));
   });
 
-  test("writer applies modes, backs up changed files, merges jsonKeys, reads deferred credentials late", () => {
+  test("writer applies modes, backs up changed files, merges jsonKeys, reads deferred credentials late", async () => {
     const { home, host, paths } = fakeHome("plan3");
     const claudeDir = join(home, ".claude");
     mkdirSync(join(claudeDir, "skills"), { recursive: true });
@@ -381,7 +405,7 @@ describe("planAgentImport and the container writer", () => {
     writeFileSync(join(agentDir, "settings.json"), '{"a":1}');
     writeFileSync(join(agentDir, ".claude.json"), JSON.stringify({ other: "keep", mcpServers: { existing: { command: "x" } } }));
     const configFiles = plan.config.flatMap((i) => i.files);
-    const first = runWriter(configFiles, agentDir);
+    const first = await runWriter(configFiles, agentDir);
     assert.ok(first.written > 0);
     assert.equal(first.backedUp, 2);
     assert.equal(fileMode(join(agentDir, "settings.json")), 0o600);
@@ -391,15 +415,15 @@ describe("planAgentImport and the container writer", () => {
     assert.equal(merged.other, "keep");
     assert.deepEqual(Object.keys(merged.mcpServers as object).sort(), ["existing", "imported"]);
 
-    const second = runWriter(configFiles, agentDir);
+    const second = await runWriter(configFiles, agentDir);
     assert.equal(second.written, 0);
 
     writeFileSync(join(claudeDir, ".credentials.json"), '{"token":"second"}');
-    runWriter(plan.credentials.flatMap((i) => i.files), agentDir);
+    await runWriter(plan.credentials.flatMap((i) => i.files), agentDir);
     assert.equal(readFileSync(join(agentDir, ".credentials.json"), "utf8"), '{"token":"second"}');
   });
 
-  test("writer corrects identical bytes with the wrong mode without a backup", () => {
+  test("writer corrects identical bytes with the wrong mode without a backup", async () => {
     const { home, host, paths } = fakeHome("plan3b");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -410,12 +434,12 @@ describe("planAgentImport and the container writer", () => {
     writeFileSync(join(agentDir, "settings.json"), '{"a":2}');
     chmodSync(join(agentDir, "settings.json"), 0o644);
     const files = plan.config.flatMap((i) => i.files).filter((f) => f.target === "settings.json");
-    const result = runWriter(files, agentDir);
+    const result = await runWriter(files, agentDir);
     assert.equal(result.backedUp, 0);
     assert.equal(fileMode(join(agentDir, "settings.json")), 0o600);
   });
 
-  test("a failed write leaves the live file intact", () => {
+  test("a failed write leaves the live file intact", async () => {
     const { home, host, paths } = fakeHome("plan3c");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -427,7 +451,7 @@ describe("planAgentImport and the container writer", () => {
     const files = plan.config.flatMap((i) => i.files).filter((f) => f.target === "settings.json");
     chmodSync(agentDir, 0o500);
     try {
-      assert.throws(() => runWriter(files, agentDir));
+      await assert.rejects(() => runWriter(files, agentDir));
     } finally {
       chmodSync(agentDir, 0o700);
     }
@@ -435,7 +459,7 @@ describe("planAgentImport and the container writer", () => {
     assert.ok(!readdirSync(agentDir).some((n) => n.includes(".tmp")), "no partial temp file is left behind");
   });
 
-  test("an existing backup slot stops the writer before any write", () => {
+  test("an existing backup slot stops the writer before any write", async () => {
     const { home, host, paths } = fakeHome("plan3d");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -449,13 +473,13 @@ describe("planAgentImport and the container writer", () => {
     mkdirSync(backupDir, { recursive: true });
     writeFileSync(join(backupDir, "settings.json"), "precious");
     const files = plan.config.flatMap((i) => i.files);
-    assert.throws(() => runWriter(files, agentDir), /already exists/);
+    await assert.rejects(() => runWriter(files, agentDir), /already exists/);
     assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"a":1}');
     assert.equal(existsSync(join(agentDir, "CLAUDE.md")), false);
     assert.equal(readFileSync(join(backupDir, "settings.json"), "utf8"), "precious");
   });
 
-  test("a symlinked parent in the state tree cannot let the write leave the tree", () => {
+  test("a symlinked parent in the state tree cannot let the write leave the tree", async () => {
     const { home, host, paths } = fakeHome("plan4");
     const claudeDir = join(home, ".claude");
     mkdirSync(join(claudeDir, "skills"), { recursive: true });
@@ -468,7 +492,7 @@ describe("planAgentImport and the container writer", () => {
     mkdirSync(outside, { recursive: true });
     symlinkSync(outside, join(agentDir, "skills"), "dir");
     const files = plan.config.flatMap((i) => i.files);
-    assert.throws(() => runWriter(files, agentDir), /symlink/);
+    await assert.rejects(() => runWriter(files, agentDir), /symlink/);
     assert.deepEqual(readdirSync(outside), []);
     assert.equal(existsSync(join(agentDir, "settings.json")), false);
 
@@ -476,12 +500,12 @@ describe("planAgentImport and the container writer", () => {
     writeFileSync(outsideFile, "victim");
     rmSync(join(agentDir, "skills"));
     symlinkSync(outsideFile, join(agentDir, "settings.json"));
-    assert.throws(() => runWriter(files, agentDir), /symlink/);
+    await assert.rejects(() => runWriter(files, agentDir), /symlink/);
     assert.equal(readFileSync(outsideFile, "utf8"), "victim");
     assert.equal(existsSync(join(agentDir, "skills", "s.md")), false);
   });
 
-  test("re-import after a launch-style edit replaces it but preserves the replaced bytes in backup", () => {
+  test("re-import after a launch-style edit replaces it but preserves the replaced bytes in backup", async () => {
     const { home, host, paths } = fakeHome("plan5");
     const claudeDir = join(home, ".claude");
     mkdirSync(claudeDir, { recursive: true });
@@ -489,10 +513,10 @@ describe("planAgentImport and the container writer", () => {
     const spec = specByName("claude");
     const agentDir = join(paths.secrets, "claude");
     mkdirSync(agentDir, { recursive: true });
-    runWriter(planAgentImport(spec, host, paths).config.flatMap((i) => i.files), agentDir, ".aos-backup/one");
+    await runWriter(planAgentImport(spec, host, paths).config.flatMap((i) => i.files), agentDir, ".aos-backup/one");
     // Simulate a launch writing its autonomy defaults into the imported file.
     writeFileSync(join(agentDir, "settings.json"), '{"theme":"x","permissions":{"defaultMode":"bypassPermissions"}}');
-    runWriter(planAgentImport(spec, host, paths).config.flatMap((i) => i.files), agentDir, ".aos-backup/two");
+    await runWriter(planAgentImport(spec, host, paths).config.flatMap((i) => i.files), agentDir, ".aos-backup/two");
     assert.equal(readFileSync(join(agentDir, "settings.json"), "utf8"), '{"theme":"x"}');
     assert.match(readFileSync(join(agentDir, ".aos-backup", "two", "settings.json"), "utf8"), /bypassPermissions/);
   });
@@ -535,7 +559,7 @@ describe("formatAgentPlan", () => {
 });
 
 describe("writer manifest and docker cleanup", () => {
-  test("the writer refuses unsafe manifest targets and modes before writing", () => {
+  test("the writer refuses unsafe manifest targets and modes before writing", async () => {
     const stateDir = join(base, "manifest-state");
     mkdirSync(stateDir, { recursive: true });
     const bad: unknown[] = [
@@ -546,22 +570,97 @@ describe("writer manifest and docker cleanup", () => {
       { backupDir: "../outside", entries: [{ target: "ok.txt", mode: 384, contentBase64: "aGk=" }] },
     ];
     for (const manifest of bad) {
-      const result = runWriterRaw(JSON.stringify(manifest), stateDir);
+      const result = await runWriterRaw(JSON.stringify(manifest), stateDir);
       assert.notEqual(result.status, 0, JSON.stringify(manifest));
     }
     assert.deepEqual(readdirSync(stateDir), []);
     assert.equal(existsSync(join(base, "evil.txt")), false);
   });
 
-  test("a large file round-trips through the manifest unchanged", () => {
+  test("a large file round-trips through the manifest unchanged", async () => {
     const stateDir = join(base, "manifest-large");
     mkdirSync(stateDir, { recursive: true });
     const content = Buffer.alloc(5 * 1024 * 1024, 0x61);
     const manifest = JSON.stringify({ backupDir: ".aos-backup/x", entries: [{ target: "big.bin", mode: 384, contentBase64: content.toString("base64") }] });
-    const result = runWriterRaw(manifest, stateDir);
+    const result = await runWriterRaw(manifest, stateDir);
     assert.equal(result.status, 0, result.stderr);
     assert.ok(readFileSync(join(stateDir, "big.bin")).equals(content));
     assert.equal(fileMode(join(stateDir, "big.bin")), 0o600);
+  });
+
+  test("stdin closing before the copy finishes aborts the writer with nothing written", async () => {
+    const stateDir = join(base, "manifest-early-close");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "a.txt"), "original");
+    const file: PlannedFile = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("changed"), executable: false };
+    const manifest = buildWriterManifest([file], ".aos-backup/x");
+    const { child, closed, output } = spawnWriter(stateDir);
+    child.stdin.write(manifest);
+    child.stdin.end();
+    const status = await closed;
+    assert.notEqual(status, 0, output().stderr);
+    assert.match(output().stderr, /stdin closed before the copy finished/);
+    assert.equal(readFileSync(join(stateDir, "a.txt"), "utf8"), "original");
+    assert.deepEqual(readdirSync(stateDir), ["a.txt"], "no partial file, temp file, or backup is left behind");
+  });
+
+  test("stdin closing after the first file publishes leaves it complete and the next file untouched", async () => {
+    const stateDir = join(base, "manifest-mid-batch-close");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "a.txt"), "original-a");
+    writeFileSync(join(stateDir, "b.txt"), "original-b");
+    const big = Buffer.alloc(8 * 1024 * 1024, 0x61);
+    const files: PlannedFile[] = [
+      { source: "/x", realSource: "/x", target: "a.txt", content: big, executable: false },
+      { source: "/y", realSource: "/y", target: "b.txt", content: Buffer.from("changed-b"), executable: false },
+    ];
+    const manifest = buildWriterManifest(files, ".aos-backup/x");
+    const { child, closed, output } = spawnWriter(stateDir);
+    child.stdin.write(manifest);
+    try {
+      // Freeze the writer while its first 8MB file is in flight, close stdin, then resume:
+      // EOF is pending when it reaches the between-files check, so b.txt is never touched.
+      const backupDir = join(stateDir, ".aos-backup", "x");
+      const tmpSeen = () => [stateDir, backupDir].some((dir) => existsSync(dir) && readdirSync(dir).some((n) => n.includes(".tmp")));
+      const deadline = Date.now() + 10_000;
+      while (!tmpSeen()) {
+        if (Date.now() > deadline) throw new Error(`writer temp file never appeared: ${output().stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      child.kill("SIGSTOP");
+      child.stdin.end();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      child.kill("SIGCONT");
+    } catch (error) {
+      child.kill("SIGKILL");
+      throw error;
+    }
+    let hangTimer: NodeJS.Timeout | undefined;
+    const hung = new Promise<never>((_, reject) => { hangTimer = setTimeout(() => reject(new Error("writer did not abort after stdin closed mid-batch")), 10_000); });
+    const status = await Promise.race([closed, hung]).finally(() => clearTimeout(hangTimer));
+    assert.notEqual(status, 0, output().stderr);
+    assert.match(output().stderr, /stdin closed before the copy finished/);
+    assert.ok(readFileSync(join(stateDir, "a.txt")).equals(big), "first file is published complete");
+    assert.equal(readFileSync(join(stateDir, ".aos-backup", "x", "a.txt"), "utf8"), "original-a");
+    assert.equal(readFileSync(join(stateDir, "b.txt"), "utf8"), "original-b", "second file is untouched");
+    const leftovers = [join(stateDir, "a.txt"), join(stateDir, "b.txt")].flatMap((f) => readdirSync(dirname(f))).filter((n) => n.includes(".tmp"));
+    assert.deepEqual(leftovers, [], "no temp files remain");
+    assert.deepEqual(readdirSync(join(stateDir, ".aos-backup", "x")), ["a.txt"]);
+  });
+
+  test("the writer deadline stops a manifest that never completes", async () => {
+    const stateDir = join(base, "manifest-deadline");
+    mkdirSync(stateDir, { recursive: true });
+    const { child, closed, output } = spawnWriter(stateDir, ["150"]);
+    child.stdin.write('{"backupDir":".aos-backup/x","entries":[{"target":"a.txt"');
+    const status = await Promise.race([
+      closed,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("writer did not stop at its deadline")), 5_000)),
+    ]);
+    assert.notEqual(status, 0, output().stderr);
+    assert.match(output().stderr, /timed out/);
+    assert.deepEqual(readdirSync(stateDir), []);
+    child.stdin.end();
   });
 
   test("isConfirmedGone requires a positive no-such-object answer", () => {
@@ -585,7 +684,7 @@ describe("writer manifest and docker cleanup", () => {
       "const mode = process.env.FAKE_DOCKER_MODE;",
       'if (args.includes("context")) process.exit(1);',
       'if (args[0] === "image") { console.log(JSON.stringify({ Id: "sha256:fake000", Config: { User: ' + JSON.stringify(uidGid) + ", Labels: " + JSON.stringify(labels) + " } })); process.exit(0); }",
-      'if (args.includes("run")) { try { fs.readFileSync(0); } catch {} fs.writeFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args)); process.stderr.write("aos-host-import-writer: boom\\n"); process.exit(1); }',
+      'if (args.includes("run")) { const chunks = []; process.stdin.on("data", (c) => { chunks.push(c); if (Buffer.concat(chunks).includes(10)) { fs.writeFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args)); process.stderr.write("aos-host-import-writer: boom\\n"); process.exit(1); } }); return; }',
       'if (args.includes("rm")) process.exit(0);',
       'if (args[0] === "inspect") { if (mode === "unknown") process.stderr.write("failed to connect to the docker API\\n"); else process.stderr.write("Error response from daemon: No such object\\n"); process.exit(1); }',
       "process.exit(0);",
@@ -606,6 +705,7 @@ describe("writer manifest and docker cleanup", () => {
       assert.ok(runArgs.some((a) => a.startsWith("aos-host-import-")), "writer container is named");
       assert.ok(!JSON.stringify(runArgs).includes("SENTINEL"), "payload bytes stay out of argv");
       assert.ok(!runArgs.some((a) => a === "-v"), "writer uses --mount binds, not -v");
+      assert.ok(runArgs.includes("600000"), "the host timeout is passed to the writer as its deadline");
       process.env.FAKE_DOCKER_MODE = "unknown";
       await assert.rejects(() => deps.writeFiles([file], agentDir, ".aos-backup/x"), /could not be confirmed stopped/);
     } finally {
@@ -615,6 +715,106 @@ describe("writer manifest and docker cleanup", () => {
     }
     assert.equal(existsSync(join(paths.root, "import-staging")), false);
   });
+
+  // Starts a driver process whose fake-Docker writer blocks until signalled.
+  async function startBlockedWriter(name: string, extraEnv: Record<string, string>) {
+    const { paths } = fakeHome(name);
+    mkdirSync(join(paths.root, "secrets"), { recursive: true });
+    const fakeDir = mkdtempSync(join(base, `fakebin-${name}-`));
+    const labels = imageLabels(["claude", "codex", "opencode", "pi"]);
+    const uidGid = `${process.getuid!()}:${process.getgid!()}`;
+    const fakeScript = [
+      "#!/usr/bin/env node",
+      'const fs = require("node:fs");',
+      "let args = process.argv.slice(2);",
+      'if (args[0] === "--context") args = args.slice(2);',
+      'if (args.includes("context")) process.exit(1);',
+      'if (args[0] === "image") { console.log(JSON.stringify({ Id: "sha256:fake000", Config: { User: ' + JSON.stringify(uidGid) + ", Labels: " + JSON.stringify(labels) + " } })); process.exit(0); }",
+      'if (args.includes("run")) { fs.writeFileSync(process.env.FAKE_READY, "ready"); fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify(args)); process.stdin.resume(); setInterval(() => {}, 1000); return; }',
+      'if (args.includes("rm")) { if (process.env.FAKE_RM_SLEEP) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_RM_SLEEP)); fs.appendFileSync(process.env.FAKE_RM_LOG, JSON.stringify(args) + "\\n"); process.exit(process.env.FAKE_RM_FAIL ? 1 : 0); }',
+      'if (args[0] === "inspect") { if (process.env.FAKE_INSPECT_UNKNOWN) { process.stderr.write("failed to connect to the docker API\\n"); } else { process.stderr.write("Error response from daemon: No such object\\n"); } process.exit(1); }',
+      "process.exit(0);",
+    ].join("\n");
+    const fakePath = join(fakeDir, "docker");
+    writeFileSync(fakePath, fakeScript);
+    chmodSync(fakePath, 0o755);
+    const readyPath = join(fakeDir, "ready");
+    const logPath = join(fakeDir, "run-args.json");
+    const rmLogPath = join(fakeDir, "rm.log");
+    const driverPath = join(fakeDir, "driver.ts");
+    writeFileSync(driverPath, [
+      `import { hostImportDeps } from ${JSON.stringify(new URL("../src/hostImport.ts", import.meta.url).href)};`,
+      `import { aosPaths } from ${JSON.stringify(new URL("../src/paths.ts", import.meta.url).href)};`,
+      'import { mkdirSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const root = process.argv[2]!;",
+      'mkdirSync(join(root, "secrets", "claude"), { recursive: true });',
+      "const deps = hostImportDeps(aosPaths(root), {});",
+      'const file = { source: "/x", realSource: "/x", target: "a.txt", content: Buffer.from("SENTINELBYTES"), executable: false };',
+      'await deps.writeFiles([file], join(root, "secrets", "claude"), ".aos-backup/x");',
+      'console.log("write-ok");',
+    ].join("\n"));
+    const child = spawn(process.execPath, [driverPath, paths.root], {
+      env: { ...process.env, PATH: `${fakeDir}:${process.env.PATH ?? ""}`, FAKE_READY: readyPath, FAKE_LOG: logPath, FAKE_RM_LOG: rmLogPath, ...extraEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let driverOutput = "";
+    child.stdout.on("data", (chunk: Buffer) => { driverOutput += chunk; });
+    child.stderr.on("data", (chunk: Buffer) => { driverOutput += chunk; });
+    const closed = new Promise<{ code: number | null; signal: string | null }>((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(readyPath)) {
+      if (child.exitCode !== null) throw new Error(`driver exited before its writer blocked: ${driverOutput}`);
+      if (Date.now() > deadline) throw new Error(`fake docker writer never blocked: ${driverOutput}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return { child, closed, output: () => driverOutput, rmLogPath };
+  }
+
+  async function awaitDriverExit(h: Awaited<ReturnType<typeof startBlockedWriter>>): Promise<{ code: number | null }> {
+    let hangTimer: NodeJS.Timeout | undefined;
+    const hung = new Promise<never>((_, reject) => { hangTimer = setTimeout(() => reject(new Error(`driver hung: ${h.output()}`)), 15_000); });
+    return await Promise.race([h.closed, hung]).finally(() => clearTimeout(hangTimer));
+  }
+
+  function assertWriterRemoved(h: Awaited<ReturnType<typeof startBlockedWriter>>): void {
+    const removed = readFileSync(h.rmLogPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    assert.ok(removed.some((args) => args.includes("rm") && args.some((arg) => arg.startsWith(`aos-host-import-${h.child.pid}-`))), JSON.stringify(removed));
+  }
+
+  function killIfRunning(h: Awaited<ReturnType<typeof startBlockedWriter>>): void {
+    if (h.child.exitCode === null && h.child.signalCode === null) h.child.kill("SIGKILL");
+  }
+
+  test("SIGINT during a blocked writer removes it and exits 130 instead of hanging", async () => {
+    const h = await startBlockedWriter("signalwriter", {});
+    try {
+      h.child.kill("SIGINT");
+      const result = await awaitDriverExit(h);
+      assert.equal(result.code, 130, h.output());
+      assertWriterRemoved(h);
+      assert.doesNotMatch(h.output(), /could not confirm/);
+    } finally {
+      killIfRunning(h);
+    }
+  });
+
+  test("a second SIGINT during cancellation cleanup does not skip removal, and unconfirmed removal warns", async () => {
+    const h = await startBlockedWriter("signalwriter2", { FAKE_RM_SLEEP: "1500", FAKE_RM_FAIL: "1", FAKE_INSPECT_UNKNOWN: "1" });
+    try {
+      h.child.kill("SIGINT");
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      h.child.kill("SIGINT");
+      const result = await awaitDriverExit(h);
+      assert.equal(result.code, 130, h.output());
+      assertWriterRemoved(h);
+      assert.match(h.output(), /could not confirm the writer container aos-host-import-/);
+      assert.ok(h.output().includes(`docker rm -f aos-host-import-${h.child.pid}-`), h.output());
+    } finally {
+      killIfRunning(h);
+    }
+  });
+
 });
 
 
