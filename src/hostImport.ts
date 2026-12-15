@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -16,12 +16,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { constants as signalConstants, homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import type { AgentPin, AgentSpec } from "./agents.ts";
 import { DOCKER_CONTEXT_DIR, LAUNCH_LABEL, dockerSelectionArgs, dockerSync, imageConfig, hostIds } from "./docker.ts";
 import { PROXY_ENV_NAMES, mountSpec } from "./container.ts";
-import { cleanupOnExit } from "./exit.ts";
 import { AosError } from "./errors.ts";
 import type { HostContext, HostItem, HostPathRewrite } from "./hostReuseSpec.ts";
 import { hostToolEnv } from "./hostenv.ts";
@@ -88,6 +87,8 @@ export interface HostImportOptions {
   readonly hostVersion: (spec: AgentSpec) => string | undefined;
   readonly npmHasVersion: (pkg: string, version: string) => boolean | undefined;
   readonly imageBuilt: () => boolean;
+  /** Removes writer containers left behind by an earlier import whose host process died. */
+  readonly sweepLeftoverWriters: () => void;
   /** Refuses (throws) when a running aos session mounts this agent's state tree. */
   readonly assertNoRunningSession: (agentDir: string) => void;
   /** Stages the files host-side and writes them into agent state (in a throwaway container). */
@@ -1289,16 +1290,28 @@ export function ensureDirInside(root: string, dir: string): void {
 /**
  * The in-container writer. It runs as a short-lived script (the image's node) in a
  * throwaway container that mounts only the agent state directory read-write and
- * receives the whole batch on stdin as one JSON manifest of {target, mode,
- * contentBase64, mergeKeys?} entries. No file is ever staged on disk on either
- * side. The writer validates every relative target before writing anything.
+ * receives the whole batch on stdin as one newline-terminated JSON manifest of
+ * {target, mode, contentBase64, mergeKeys?} entries. No file is ever staged on
+ * disk on either side. The writer validates every relative target before
+ * writing anything. The host keeps the writer's stdin open until the writer
+ * finishes, so stdin closing early (the Docker client dying with its host,
+ * SIGKILL included) aborts the batch between files; each file still lands by
+ * fsync-then-rename, so no file is ever torn. A deadline equal to the host
+ * timeout is the backstop for a writer stuck with stdin open.
  */
 export const CONTAINER_WRITER_SCRIPT = `
 import { closeSync, constants, fchmodSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
-const stateDir = process.argv.at(-1);
+const [stateDir, timeoutArg] = process.argv.slice(1);
 function fail(message) { process.stderr.write("aos-host-import-writer: " + message + "\\n"); process.exit(1); }
+const timeoutMs = timeoutArg === undefined ? 600000 : Number(timeoutArg);
+if (!stateDir || !Number.isFinite(timeoutMs) || timeoutMs <= 0) fail("the writer arguments are malformed");
+const deadline = setTimeout(() => fail("timed out after " + timeoutMs + " ms, so aos stopped the copy"), timeoutMs);
+let stdinEnded = false;
+const noteStdinEnded = () => { stdinEnded = true; };
+process.stdin.once("end", noteStdinEnded);
+process.stdin.once("close", noteStdinEnded);
 function isPlainObject(v) { return typeof v === "object" && v !== null && !Array.isArray(v); }
 function safeTarget(t) {
   return typeof t === "string" && t !== "" && !t.startsWith("/") && !t.includes("\\\\") && !t.includes("\\0") && !t.includes("\\n") && !t.includes("\\r") && !t.split("/").includes("..");
@@ -1371,8 +1384,22 @@ function mergeBytes(dest, content, mergeKeys) {
   }
   return Buffer.from(JSON.stringify(merged, null, 2) + "\\n", "utf8");
 }
+const manifestChunks = [];
+const manifestLine = await new Promise((resolve) => {
+  const onData = (chunk) => {
+    manifestChunks.push(chunk);
+    if (chunk.includes(10)) {
+      process.stdin.off("data", onData);
+      process.stdin.pause();
+      resolve(Buffer.concat(manifestChunks).toString("utf8").split(String.fromCharCode(10))[0]);
+    }
+  };
+  process.stdin.on("data", onData);
+  process.stdin.once("end", () => { process.stdin.off("data", onData); resolve(undefined); });
+});
+process.stdin.resume();
 let manifest;
-try { manifest = JSON.parse(readFileSync(0, "utf8")); } catch { fail("could not read the writer manifest from stdin"); }
+try { manifest = JSON.parse(manifestLine); } catch { fail("could not read the writer manifest from stdin"); }
 if (!safeTarget(manifest.backupDir) || !Array.isArray(manifest.entries)) fail("the writer manifest is malformed");
 const prepared = [];
 for (const entry of manifest.entries) {
@@ -1394,7 +1421,14 @@ for (const entry of manifest.entries) {
 }
 let written = 0;
 let backedUp = 0;
+function failIfStdinEnded() {
+  if (stdinEnded) fail("stdin closed before the copy finished, so aos stopped the copy (after writing " + written + " file(s); earlier replacements stand and previous files are backed up in " + join(stateDir, manifest.backupDir) + ")");
+}
+await new Promise((resolve) => setImmediate(resolve));
+failIfStdinEnded();
 for (const item of prepared) {
+  await new Promise((resolve) => setImmediate(resolve));
+  failIfStdinEnded();
   const { entry, dest, backupDest, finalBytes } = item;
   try {
     ensureInside(stateDir, dirname(dest));
@@ -1418,6 +1452,9 @@ for (const item of prepared) {
     written++;
   } catch (e) { fail(e.message + " (after writing " + written + " file(s); earlier replacements stand and previous files are backed up in " + join(stateDir, manifest.backupDir) + ")"); }
 }
+// Pausing stdin releases the event loop so the writer can exit while the host still holds stdin open.
+process.stdin.pause();
+clearTimeout(deadline);
 console.log(JSON.stringify({ written, backedUp }));
 `.trim();
 
@@ -1451,8 +1488,10 @@ function readDeferredSource(file: PlannedFile): Buffer {
 
 /**
  * Builds the stdin manifest for the writer container: one JSON document of
- * {target, mode, contentBase64, mergeKeys?} entries. Contents travel only in
- * this payload: never on disk, never in argv or env, never in logs.
+ * {target, mode, contentBase64, mergeKeys?} entries, newline-terminated so the
+ * writer can read it without waiting for stdin to close (the host holds stdin
+ * open until the writer finishes). Contents travel only in this payload:
+ * never on disk, never in argv or env, never in logs.
  */
 export const MAX_MANIFEST_BYTES = 100 * 1024 * 1024;
 
@@ -1472,7 +1511,7 @@ export function buildWriterManifest(files: readonly PlannedFile[], backupDirRel:
       contentBase64: content.toString("base64"),
     };
   });
-  return JSON.stringify({ backupDir: backupDirRel, entries });
+  return JSON.stringify({ backupDir: backupDirRel, entries }) + "\n";
 }
 
 /** True only when Docker positively confirms the container is gone (a "no such object" inspect). */
@@ -1521,56 +1560,160 @@ export function assertNoRunningSessionFor(agentDir: string): void {
   }
 }
 
-function runWriterInDocker(files: readonly PlannedFile[], agentDir: string, backupDirRel: string): { written: number; backedUp: number } {
+export const HOST_IMPORT_WRITER_PREFIX = "aos-host-import-";
+const WRITER_NAME_PATTERN = /^aos-host-import-(\d+)-[0-9a-f]+$/;
+/** Host-side cap on one writer run; the same value is passed to the writer as its deadline. */
+export const WRITER_TIMEOUT_MS = 600_000;
+const WRITER_MAX_OUTPUT = 10 * 1024 * 1024;
+
+/**
+ * Removes writer containers from earlier imports whose host died before it
+ * could remove them itself (SIGKILL leaves no cleanup chance; the writer's
+ * stdin-close abort and deadline cover most cases, this is the backstop).
+ * Writers are named with their host pid: a writer whose pid is still alive
+ * belongs to a concurrent import and is left alone. Best effort, because the
+ * import fails later on its own Docker checks when Docker is unreachable.
+ */
+export function sweepLeftoverHostImportWriters(): void {
+  const listed = dockerSync(["ps", "-a", "--filter", `name=^${HOST_IMPORT_WRITER_PREFIX}`, "--format", "{{.Names}}"]);
+  if (!listed.ok) return;
+  for (const raw of listed.stdout.split("\n")) {
+    const name = raw.trim().replace(/^\//, "");
+    if (!WRITER_NAME_PATTERN.test(name)) continue;
+    const pid = Number(WRITER_NAME_PATTERN.exec(name)?.[1]);
+    if (pid !== process.pid && pidIsAlive(pid)) continue;
+    dockerSync(["rm", "-f", name]);
+  }
+}
+
+function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Runs the writer container as an async child in its own process group, so
+ * signals reach this process while it waits (a synchronous spawn would block
+ * the handlers). SIGINT/SIGTERM/SIGHUP are forwarded to the Docker client
+ * group, escalated to SIGKILL after a bounded grace, and the named writer is
+ * removed before exiting with 128+signal. The manifest is written but stdin
+ * stays open until the client closes, so the writer aborting on stdin close
+ * also covers this host dying outright (SIGKILL included): the orphaned
+ * client sees its stdin end and closes the container's stdin. A timed-out or
+ * killed Docker client alone does not prove the container stopped, so every
+ * failure path removes the writer by name and confirms it is gone.
+ */
+async function runWriterInDocker(files: readonly PlannedFile[], agentDir: string, backupDirRel: string): Promise<{ written: number; backedUp: number }> {
   // The same validated image reference launches use: the immutable ID of the
   // image built from this aos version for this Mac user, never the mutable tag.
   const ready = assertImageReady(hostIds());
   const ids = hostIds();
-  const name = `aos-host-import-${process.pid}-${randomBytes(4).toString("hex")}`;
+  const name = `${HOST_IMPORT_WRITER_PREFIX}${process.pid}-${randomBytes(4).toString("hex")}`;
   const manifest = buildWriterManifest(files, backupDirRel);
-  // On SIGINT/SIGTERM the named writer is removed by the exit cleanup; a timed-out
-  // or killed Docker client alone does not prove the container stopped.
-  const detach = cleanupOnExit(() => {
-    try {
-      dockerSync(["rm", "-f", name]);
-    } catch {
-      // Best effort: the result handling below reports what could not be confirmed.
-    }
+  const args = [
+    ...dockerSelectionArgs(),
+    "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    ...PROXY_ENV_NAMES.flatMap((proxyName) => ["--env", `${proxyName}=`]),
+    "--name", name,
+    "--user", `${ids.uid}:${ids.gid}`,
+    "--mount", mountSpec({ hostPath: canonicalPath(agentDir), sandboxPath: "/state" }),
+    "--entrypoint", "node",
+    ready.id, "--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, "/state", String(WRITER_TIMEOUT_MS),
+  ];
+  return await new Promise<{ written: number; backedUp: number }>((resolve, reject) => {
+    const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"], detached: true });
+    let stdout = "";
+    let stderr = "";
+    let overflow = false;
+    let cancelled: NodeJS.Signals | undefined;
+    let timedOut = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const killGroup = (signal: NodeJS.Signals): void => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // Already gone.
+        }
+      }
+    };
+    const forward = (signal: NodeJS.Signals): void => {
+      cancelled ??= signal;
+      killGroup(signal);
+      killTimer ??= setTimeout(() => killGroup("SIGKILL"), 5_000);
+    };
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killGroup("SIGKILL");
+    }, WRITER_TIMEOUT_MS);
+    process.on("SIGINT", forward);
+    process.on("SIGTERM", forward);
+    process.on("SIGHUP", forward);
+    const cleanup = (): void => {
+      process.off("SIGINT", forward);
+      process.off("SIGTERM", forward);
+      process.off("SIGHUP", forward);
+      clearTimeout(killTimer);
+      clearTimeout(timeoutTimer);
+    };
+    const collect = (chunk: Buffer, assign: (text: string) => void): void => {
+      assign(chunk.toString("utf8"));
+      if (stdout.length + stderr.length > WRITER_MAX_OUTPUT && !overflow) {
+        overflow = true;
+        killGroup("SIGKILL");
+      }
+    };
+    child.stdout.on("data", (chunk: Buffer) => collect(chunk, (text) => { stdout += text; }));
+    child.stderr.on("data", (chunk: Buffer) => collect(chunk, (text) => { stderr += text; }));
+    // A broken pipe while writing is the close/error path's echo, not a failure of its own.
+    child.stdin.on("error", () => {});
+    child.stdin.write(manifest);
+    child.on("error", (error) => {
+      cleanup();
+      reject(new AosError(`Writing the imported files into ${agentDir} failed: docker failed to start (${error.message})`));
+    });
+    child.on("close", (code, killedBy) => {
+      cleanup();
+      try {
+        child.stdin.end();
+      } catch {
+        // Already gone.
+      }
+      const lastLine = stdout.trim().split("\n").filter(Boolean).pop() ?? "";
+      if (cancelled !== undefined || timedOut || overflow || code !== 0 || killedBy !== null) {
+        dockerSync(["rm", "-f", name]);
+      }
+      if (cancelled !== undefined) {
+        process.exit(128 + (signalConstants.signals[cancelled] ?? 1));
+      }
+      if (timedOut || overflow || code !== 0 || killedBy !== null) {
+        const inspected = dockerSync(["inspect", name]);
+        const gone = isConfirmedGone(inspected.ok, inspected.stderr);
+        const detailText = timedOut
+          ? `timed out after ${WRITER_TIMEOUT_MS / 1000} seconds`
+          : overflow
+            ? "writer output exceeded 10 MB"
+            : stderr.trim() || lastLine || killedBy || "docker failed";
+        const detail = detailText.split("\n").slice(0, 3).join(" ");
+        const cleanupNote = gone ? "" : ` The writer container ${name} could not be confirmed stopped; remove it by hand.`;
+        reject(new AosError(`Writing the imported files into ${agentDir} failed: ${detail}${cleanupNote}`));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(lastLine) as { written?: unknown; backedUp?: unknown };
+        resolve({ written: typeof parsed.written === "number" ? parsed.written : 0, backedUp: typeof parsed.backedUp === "number" ? parsed.backedUp : 0 });
+      } catch {
+        reject(new AosError(`The writer container returned an unreadable result, so aos cannot confirm the copy into ${agentDir}.`));
+      }
+    });
   });
-  let result: { stdout: string; stderr: string; status: number | null; error?: Error };
-  try {
-    result = spawnSync(
-      "docker",
-      [
-        ...dockerSelectionArgs(),
-        "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        ...PROXY_ENV_NAMES.flatMap((proxyName) => ["--env", `${proxyName}=`]),
-        "--name", name,
-        "--user", `${ids.uid}:${ids.gid}`,
-        "--mount", mountSpec({ hostPath: canonicalPath(agentDir), sandboxPath: "/state" }),
-        "--entrypoint", "node",
-        ready.id, "--input-type=module", "-e", CONTAINER_WRITER_SCRIPT, "/state",
-      ],
-      { encoding: "utf8", input: manifest, timeout: 600_000, maxBuffer: 10 * 1024 * 1024 },
-    );
-  } finally {
-    detach();
-  }
-  const lastLine = (result.stdout ?? "").trim().split("\n").filter(Boolean).pop() ?? "";
-  if (result.error !== undefined || result.status !== 0) {
-    dockerSync(["rm", "-f", name]);
-    const inspected = dockerSync(["inspect", name]);
-    const gone = isConfirmedGone(inspected.ok, inspected.stderr);
-    const detail = ((result.stderr ?? "").trim() || lastLine || result.error?.message || "docker failed").split("\n").slice(0, 3).join(" ");
-    const cleanupNote = gone ? "" : ` The writer container ${name} could not be confirmed stopped; remove it by hand.`;
-    throw new AosError(`Writing the imported files into ${agentDir} failed: ${detail}${cleanupNote}`);
-  }
-  try {
-    const parsed = JSON.parse(lastLine) as { written?: unknown; backedUp?: unknown };
-    return { written: typeof parsed.written === "number" ? parsed.written : 0, backedUp: typeof parsed.backedUp === "number" ? parsed.backedUp : 0 };
-  } catch {
-    throw new AosError(`The writer container returned an unreadable result, so aos cannot confirm the copy into ${agentDir}.`);
-  }
 }
 function backupStamp(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, "0");
@@ -1645,6 +1788,7 @@ function assertStateOutsideDockerContext(paths: AosPaths): void {
 
 export async function runHostImport(options: HostImportOptions): Promise<number> {
   const { paths, host, specs, ask, log } = options;
+  options.sweepLeftoverWriters();
   assertStateOutsideDockerContext(paths);
   assertInitialised(paths);
   assertStateRootOutsideGitTree(paths);
@@ -1754,6 +1898,7 @@ export function hostImportDeps(paths: AosPaths, hostEnv: NodeJS.ProcessEnv): Omi
     hostVersion: (spec) => readHostVersion(spec, hostEnv),
     npmHasVersion: (pkg, version) => npmHasVersion(pkg, version, hostEnv),
     imageBuilt: () => imageConfig() !== undefined,
+    sweepLeftoverWriters: () => sweepLeftoverHostImportWriters(),
     assertNoRunningSession: (agentDir) => assertNoRunningSessionFor(agentDir),
     writeFiles: async (files, agentDir, backupDirRel) => runWriterInDocker(files, agentDir, backupDirRel),
     pinAndRebuild: (updates) => buildAgentImage(hostIds(), undefined, [], { pinUpdates: updates }),

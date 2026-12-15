@@ -222,7 +222,12 @@ directory can never ride along with a config copy. A hard-linked file is refused
 writes into the agent state tree directly: vetted files are passed to a short-lived container on stdin (no
 staging directory anywhere), and it copies the backups and atomically replaces the live files inside the
 state mount. If a session for the agent is still running when the copy starts, the import refuses; Docker must
-be reachable for the check and for the write container. The import also refuses an `AOS_ROOT` inside the install's
+be reachable for the check and for the write container. The host keeps the writer container's stdin open until
+the copy finishes, so the writer stops between files if its stdin closes early (for example when the host
+process is killed), under the same 600 second limit on the host and inside the container; interrupting the
+import with Ctrl+C forwards the signal to the Docker client and removes the writer by name. If the host is
+killed outright, the next `aos host import` sweeps any writer container it left behind whose host pid is no
+longer running. The import also refuses an `AOS_ROOT` inside the install's
 `docker/` build context, so imported logins can never be sent to the Docker daemon as build context, and refuses
 an `AOS_ROOT` inside a git project folder or its `.git` directory, which a session could mount. Keep the aos state root outside projects.
 
