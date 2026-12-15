@@ -1460,7 +1460,7 @@ export function buildWriterManifest(files: readonly PlannedFile[], backupDirRel:
   const totalBytes = files.reduce((sum, file) => sum + (file.deferred === true ? (file.size ?? 0) : file.content.length), 0);
   if (totalBytes > maxBytes) {
     throw new AosError(
-      `These files total ${Math.round(totalBytes / 1024 / 1024)} MB, over the ${Math.round(maxBytes / 1024 / 1024)} MB aos can send to the writer container at once, so nothing was written. Import one agent at a time.`,
+      `These files total ${Math.round(totalBytes / 1024 / 1024)} MB of raw content, over the ${Math.round(maxBytes / 1024 / 1024)} MB limit for one agent's config or login batch, so nothing was written. Remove or copy the largest items by hand, then import again.`,
     );
   }
   const entries = files.map((file) => {
@@ -1586,12 +1586,49 @@ function npmPackageOf(spec: AgentSpec): string | undefined {
  * folder like that can be bind-mounted by a session (possibly one already
  * running for another agent), exposing imported logins to that session.
  */
-export function assertStateRootOutsideGitTree(paths: AosPaths): void {
-  const result = spawnSync("git", ["-C", paths.root, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8", timeout: 10_000 });
-  if (result.status === 0 && result.stdout.trim() === "true") {
+export interface GitProbeResult {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly failedToStart: boolean;
+}
+
+function defaultGitProbe(paths: AosPaths, flag: string): GitProbeResult {
+  const result = spawnSync("git", ["-C", paths.root, "rev-parse", flag], { encoding: "utf8", timeout: 10_000 });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", failedToStart: result.error !== undefined };
+}
+
+/**
+ * Refuses when the state root is inside a git work tree OR its .git directory
+ * (either can be bind-mounted by a session, possibly for another agent), and
+ * fail-closed when git cannot establish that the root is outside both.
+ */
+export function assertStateRootOutsideGitTree(
+  paths: AosPaths,
+  probe: (flag: string) => GitProbeResult = (flag) => defaultGitProbe(paths, flag),
+): void {
+  for (const flag of ["--is-inside-work-tree", "--is-inside-git-dir"]) {
+    const result = probe(flag);
+    if (result.failedToStart) {
+      throw new AosError(
+        `aos could not tell whether AOS_ROOT (${paths.root}) is inside a git project folder or its .git directory because git could not be run. ` +
+          `Install or fix git, or point AOS_ROOT outside any project folder, then run again.`,
+      );
+    }
+    if (result.status === 0) {
+      if (result.stdout.trim() === "true") {
+        throw new AosError(
+          `AOS_ROOT (${paths.root}) is inside a git project folder or its .git directory, so an agent session using that project could read imported logins from it. ` +
+            `Keep the aos state root (default ~/AgenticOS) outside project folders, then run again.`,
+        );
+      }
+      continue;
+    }
+    if (/not a git repository/.test(result.stderr)) continue;
+    const detail = result.stderr.trim().split("\n")[0] ?? "";
     throw new AosError(
-      `AOS_ROOT (${paths.root}) is inside a git project folder, so an agent session using that project could read imported logins from it. ` +
-        `Keep the aos state root (default ~/AgenticOS) outside project folders, then run again.`,
+      `aos could not tell whether AOS_ROOT (${paths.root}) is inside a git project folder or its .git directory${detail !== "" ? ` (${detail})` : ""}. ` +
+        `Fix the git directory there, or point AOS_ROOT outside any project folder, then run again.`,
     );
   }
 }

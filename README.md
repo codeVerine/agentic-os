@@ -224,7 +224,7 @@ staging directory anywhere), and it copies the backups and atomically replaces t
 state mount. If a session for the agent is still running when the copy starts, the import refuses; Docker must
 be reachable for the check and for the write container. The import also refuses an `AOS_ROOT` inside the install's
 `docker/` build context, so imported logins can never be sent to the Docker daemon as build context, and refuses
-an `AOS_ROOT` inside a git project folder, which a session could mount. Keep the aos state root outside projects.
+an `AOS_ROOT` inside a git project folder or its `.git` directory, which a session could mount. Keep the aos state root outside projects.
 
 Re-running the import replaces config changes made since the last import, including entries aos itself added at
 launch (Codex project trust tables, for example), after backing the replaced files up. Launch adds its own

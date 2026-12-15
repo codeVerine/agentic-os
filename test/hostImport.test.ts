@@ -9,6 +9,7 @@ import { DOCKER_CONTEXT_DIR } from "../src/docker.ts";
 import { AosError } from "../src/errors.ts";
 import {
   assertSafeTarget,
+  assertStateRootOutsideGitTree,
   dropKeys,
   formatAgentPlan,
   CONTAINER_WRITER_SCRIPT,
@@ -783,6 +784,34 @@ describe("runHostImport", () => {
     } finally {
       rmSync(paths.root, { recursive: true, force: true });
     }
+  });
+
+  test("a root inside .git itself is refused (injected probe and real git)", async () => {
+    const ctx = setup("run-gitdir", []);
+    const probeTrue = (flag: string) => ({ status: 0, stdout: flag === "--is-inside-git-dir" ? "true\n" : "false\n", stderr: "", failedToStart: false });
+    assert.throws(() => assertStateRootOutsideGitTree(ctx.paths, probeTrue), /inside a git project folder or its .git directory/);
+    const { execFileSync } = await import("node:child_process");
+    const project = join(base, "gitmeta");
+    mkdirSync(project, { recursive: true });
+    execFileSync("git", ["init", "--quiet", project]);
+    const paths = aosPaths(join(project, ".git", "aosroot"));
+    mkdirSync(join(paths.root, "secrets"), { recursive: true });
+    await assert.rejects(() => runHostImport({ ...ctx.options, paths }), /inside a git project folder or its .git directory/);
+  });
+
+  test("an indeterminate git probe refuses fail-closed; a confirmed non-repository passes", async () => {
+    const ctx = setup("run-gitprobe", []);
+    assert.throws(
+      () => assertStateRootOutsideGitTree(ctx.paths, () => ({ status: null, stdout: "", stderr: "", failedToStart: true })),
+      /could not tell/,
+    );
+    assert.throws(
+      () => assertStateRootOutsideGitTree(ctx.paths, () => ({ status: 128, stdout: "", stderr: "fatal: bad .git file", failedToStart: false })),
+      /could not tell.*bad .git file/,
+    );
+    assert.doesNotThrow(() =>
+      assertStateRootOutsideGitTree(ctx.paths, () => ({ status: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git", failedToStart: false })),
+    );
   });
 
   test("an AOS_ROOT inside a git work tree is refused", async () => {
